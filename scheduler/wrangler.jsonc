@@ -5,5 +5,8 @@
   "compatibility_date": "2026-11-01",
   "triggers": { "crons": ["30 23 * * *", "30 11 * * *"] },
   "vars": { "REPO": "incrediblecrab/us-dataset-products", "MODE": "log" },
-  "observability": { "enabled": true }
+  "observability": { "enabled": true },
+  // Cron triggers only: no public URL, since the Worker has no fetch handler.
+  "workers_dev": false,
+  "preview_urls": false
 }
