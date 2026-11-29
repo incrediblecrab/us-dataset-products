@@ -2,6 +2,7 @@
 # First assemble the case-centric dataset from the document datasets and the docket pages due for a check, then sync every collection with www.supremecourt.gov within one time budget, in the order sources.COLLECTIONS lists them: each collection reads its listing pages, fetches what is new or changed, and commits to its category's dataset. Each collection still to come keeps --reserve-minutes of the budget, so a long backfill cannot starve the updates after it. Then verify each collection the run changed against its manifest.
 # Writes to Hugging Face use Trusted Publishing: with `id-token: write`, the CLI sets HF_OIDC_RESOURCE to each collection's dataset before writing to it, so no Hugging Face token is stored anywhere. The workflow uses no secret.
 name: scotus-pipeline
+run-name: ${{ inputs.trigger == 'fallback' && format('{0} (fallback scheduler)', github.workflow) || github.workflow }}
 
 on:
   schedule:
@@ -19,6 +20,9 @@ on:
         default: ""
       cases_budget_minutes:
         description: "Minutes the cases job may take (empty: 60; 0 skips it)"
+        default: ""
+      trigger:
+        description: "Set to fallback by the fallback scheduler (scheduler/); leave empty for a manual run"
         default: ""
 
 permissions: {}

@@ -2,6 +2,7 @@
 # The probe makes one request to the Board's Beige Book landing page and one read of the dataset's metadata, whose card carries the lease, backoff and listing state from the manifest (downloading manifest.json itself would count as a dataset download). When the probe says a sync is needed, sync within the time budget; after a sync that committed, verify the Hub against the manifest and every list, and squash long history. A sync that ran out of budget while still fetching starts the next run itself.
 # Writes to Hugging Face use Trusted Publishing: with `id-token: write`, the CLI sets HF_OIDC_RESOURCE from its --repo, so no Hugging Face token is stored anywhere. The workflow uses no secret.
 name: fed-pipeline
+run-name: ${{ inputs.trigger == 'fallback' && format('{0} (fallback scheduler)', github.workflow) || github.workflow }}
 
 on:
   schedule:
@@ -13,6 +14,9 @@ on:
         default: ""
       args:
         description: "Extra run arguments for a bounded test, e.g. --local /tmp/smoke --partitions 2026 --max-units 1 (runs without a probe; skips verify and squash)"
+        default: ""
+      trigger:
+        description: "Set to fallback by the fallback scheduler (scheduler/); leave empty for a manual run"
         default: ""
 
 permissions: {}

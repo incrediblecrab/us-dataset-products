@@ -2,6 +2,7 @@
 # The probe checks New York filing counts by year, the two FEMA file hashes, and the dataset card render. When the probe says only the card render changed, the workflow commits the card alone; otherwise a needed sync harvests New York and FEMA (when fema.gov refuses the runner, it reuses the FEMA files the last build stored, once they match the manifest), builds all tables from reviewed pins, commits only if the manifest and card changed, and verifies what was published. After any publishable update, the pin check opens one GitHub issue per new LOCUS or BIA release and passes with a warning linking to the open issue. The run fails if the check cannot finish or the issue cannot be looked up or filed.
 # Writes to Hugging Face use Trusted Publishing: with `id-token: write`, the CLI sets HF_OIDC_RESOURCE from its --repo before creating a writing HfApi, so no Hugging Face token is stored anywhere. The workflow uses no secret.
 name: local-laws-pipeline
+run-name: ${{ inputs.trigger == 'fallback' && format('{0} (fallback scheduler)', github.workflow) || github.workflow }}
 
 on:
   schedule:
@@ -10,6 +11,9 @@ on:
     inputs:
       args:
         description: "Extra run arguments for a manual test, e.g. --local action-smoke --workdir action-scratch (skips probe, verify and pin check)"
+        default: ""
+      trigger:
+        description: "Set to fallback by the fallback scheduler (scheduler/); leave empty for a manual run"
         default: ""
 
 permissions: {}

@@ -12,6 +12,7 @@ import health
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 11, 24, 12, tzinfo=UTC)
+FALLBACK_TITLE = "fed-pipeline (fallback scheduler)"
 FED = "incrediblecrab/us-federal-reserve-beige-book"
 OPINIONS = "incrediblecrab/us-scotus-opinions"
 LAWS = "incrediblecrab/us-local-laws"
@@ -41,9 +42,9 @@ def workflow_api(monkeypatch, runs):
     monkeypatch.setattr(health, "fetch", fetch)
 
 
-def run(at, event="schedule", conclusion="success", *, updated_at=None):
+def run(at, event="schedule", conclusion="success", *, updated_at=None, display_title="fed-pipeline"):
     return {"created_at": at.isoformat(), "updated_at": (updated_at or at).isoformat(),
-            "event": event, "status": "completed" if conclusion else "in_progress",
+            "event": event, "display_title": display_title, "status": "completed" if conclusion else "in_progress",
             "conclusion": conclusion, "html_url": "https://example.org/runs/" + str(int(at.timestamp()))}
 
 
@@ -80,6 +81,43 @@ def test_manual_and_in_progress_runs_cannot_mask_missed_schedule(monkeypatch, ag
     outcome, schedule = health.check_pipeline("fed-pipeline", "test/repo", "test-token", NOW)
     assert outcome.status == ("ok" if age is not None else "unknown")
     assert schedule.status == status
+
+
+@pytest.mark.parametrize(("conclusion", "status", "age_status"), [
+    ("success", "ok", "ok"), ("failure", "error", "ok"), ("cancelled", "warning", "error"),
+])
+def test_fallback_counts_for_outcome_and_non_cancelled_schedule_age(monkeypatch, conclusion, status, age_status):
+    fallback = run(NOW - timedelta(hours=20), "workflow_dispatch", conclusion, display_title=FALLBACK_TITLE)
+    workflow_api(monkeypatch, [run(NOW - timedelta(hours=70)), fallback])
+    outcome, timing = health.check_pipeline("fed-pipeline", "test/repo", "test-token", NOW)
+    assert outcome.status == status and fallback["html_url"] in outcome.detail
+    assert timing.status == age_status
+
+
+def test_manual_dispatch_does_not_refresh_a_stale_fallback(monkeypatch):
+    fallback = run(NOW - timedelta(hours=60), "workflow_dispatch", display_title=FALLBACK_TITLE)
+    workflow_api(monkeypatch, [run(NOW - timedelta(hours=70)), fallback, run(NOW, "workflow_dispatch")])
+    outcome, timing = health.check_pipeline("fed-pipeline", "test/repo", "test-token", NOW)
+    assert outcome.status == "ok" and fallback["html_url"] in outcome.detail
+    assert timing.status == "error"
+
+
+def test_manual_failure_tied_with_a_successful_fallback_warns(monkeypatch):
+    fallback = run(NOW - timedelta(hours=1), "workflow_dispatch", updated_at=NOW, display_title=FALLBACK_TITLE)
+    manual = run(NOW - timedelta(hours=2), "workflow_dispatch", "failure", updated_at=NOW)
+    workflow_api(monkeypatch, [fallback, manual])
+    outcome, timing, warning = health.check_pipeline("fed-pipeline", "test/repo", "test-token", NOW)
+    assert outcome.status == timing.status == "ok"
+    assert warning.status == "warning" and manual["html_url"] in warning.detail
+
+
+def test_fallback_beyond_first_history_page_precedes_older_schedule(monkeypatch):
+    manual = [run(NOW - timedelta(days=i), "workflow_dispatch") for i in range(100)]
+    fallback = run(NOW - timedelta(days=100), "workflow_dispatch", display_title=FALLBACK_TITLE)
+    workflow_api(monkeypatch, [*manual, fallback, run(NOW - timedelta(days=101))])
+    outcome, timing = health.check_pipeline("fed-pipeline", "test/repo", "test-token", NOW)
+    assert outcome.status == "ok" and fallback["html_url"] in outcome.detail
+    assert timing.status == "error"
 
 
 @pytest.fixture

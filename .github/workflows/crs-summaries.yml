@@ -2,6 +2,7 @@
 # Read the CRS bill and resolution summaries changed since the last run and commit the slices they change. Once a day, ask the API for every slice's count and read again in full the slices that differ and the slices read longest ago. After a run that committed, verify the Hub against the manifest (the daily count check is the comparison with the API), and squash long history. A run that ran out of budget while still reading starts the next run itself.
 # Writes to Hugging Face use Trusted Publishing: with `id-token: write`, the CLI sets HF_OIDC_RESOURCE from the dataset's repo, so no Hugging Face token is stored anywhere. The only secret is the api.data.gov key, which crs-pipeline.yml uses too.
 name: crs-summaries
+run-name: ${{ inputs.trigger == 'fallback' && format('{0} (fallback scheduler)', github.workflow) || github.workflow }}
 
 on:
   schedule:
@@ -14,6 +15,9 @@ on:
         default: ""
       args:
         description: "Extra run arguments for a bounded test, e.g. --local /tmp/smoke --partitions 119-sconres (skips verify and squash)"
+        default: ""
+      trigger:
+        description: "Set to fallback by the fallback scheduler (scheduler/); leave empty for a manual run"
         default: ""
 
 permissions: {}

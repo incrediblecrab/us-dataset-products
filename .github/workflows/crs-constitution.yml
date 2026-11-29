@@ -2,6 +2,7 @@
 # List the Constitution Annotated on GovInfo (26 requests and 1.7 minutes when nothing had changed, on September 26, 2026), fetch the units that are new or whose package's lastModified changed, and commit. Every run downloads manifest.json, which the Hub counts as a download of the dataset. After a run that committed, squash long history only if verification against both the manifest and GovInfo passed.
 # Writes to Hugging Face use Trusted Publishing: with `id-token: write`, the CLI sets HF_OIDC_RESOURCE from the dataset's repo, so no Hugging Face token is stored anywhere. The only secret is the api.data.gov key, which GovInfo counts separately from api.congress.gov.
 name: crs-constitution
+run-name: ${{ inputs.trigger == 'fallback' && format('{0} (fallback scheduler)', github.workflow) || github.workflow }}
 
 on:
   schedule:
@@ -13,6 +14,9 @@ on:
         default: ""
       args:
         description: "Extra run arguments for a bounded test, e.g. --local /tmp/smoke --partitions GPO-CONAN-2020-SUPP --max-units 1 (skips verify and squash)"
+        default: ""
+      trigger:
+        description: "Set to fallback by the fallback scheduler (scheduler/); leave empty for a manual run"
         default: ""
 
 permissions: {}

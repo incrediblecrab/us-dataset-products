@@ -101,16 +101,22 @@ def check_pipeline(name, repo, token, now):
     def completed_at(run):
         return timestamp(run["updated_at"])
 
-    rows = []
-    # A status-filtered search is capped at 1,000 runs.
-    history = pages()
-    try:
-        batch, more = next(history)
-    except (CheckError, KeyError, ValueError, TypeError) as exc:
-        rows.append(Row(name, "error", f"Cannot check latest completed run: {exc}"))
-        batch, more = [], False
+    def is_scheduled(run):
+        return run["event"] == "schedule" or (
+            run["event"] == "workflow_dispatch" and run.get("display_title", "").endswith("(fallback scheduler)")
+        )
 
+    rows = []
     try:
+        # A status-filtered search is capped at 1,000 runs.
+        history = pages()
+        try:
+            batch, more = next(history)
+        except (CheckError, KeyError, ValueError, TypeError) as exc:
+            rows.append(Row(name, "error", f"Cannot check latest completed run: {exc}"))
+            history = pages("&status=completed")
+            batch, more = next(history)
+
         scheduled = clock = latest = success = None
         latest_key = success_at = None
         oldest_seen = now
@@ -118,33 +124,30 @@ def check_pipeline(name, repo, token, now):
             for run in batch:
                 if run["status"] != "completed":
                     continue
-                if run["event"] == "schedule":
+                scheduled_event = is_scheduled(run)
+                if scheduled_event:
                     scheduled = scheduled or run
                     if run["conclusion"] != "cancelled":
                         clock = clock or run
                 finished = completed_at(run)
                 # A non-scheduled run tied with the schedule still counts as newer.
-                key = finished, run["event"] != "schedule"
+                key = finished, not scheduled_event
                 if latest_key is None or key > latest_key:
                     latest, latest_key = run, key
                 if run["conclusion"] == "success" and (success_at is None or finished > success_at):
                     success, success_at = run, finished
             if batch:
                 oldest_seen = timestamp(batch[-1]["created_at"])
+            if not more:
+                break
 
             # Pages are ordered by creation. A re-run can start up to 30 days
             # after creation, and an attempt can take up to 35 more days.
             last_possible_end = oldest_seen + timedelta(days=30 + 35)
-            if not more or (latest and last_possible_end < completed_at(latest)):
-                if scheduled is None and (more or rows):
-                    for matches, _ in pages("&status=completed&event=schedule"):
-                        if matches:
-                            scheduled = scheduled or matches[0]
-                            clock = next((run for run in matches if run["conclusion"] != "cancelled"), None)
-                            oldest_seen = min(oldest_seen, timestamp(matches[-1]["created_at"]))
-                        if clock or now - oldest_seen > timedelta(hours=STALE_HOURS):
-                            break
-                if not more or scheduled is None or problems.get(scheduled["conclusion"]) != "error":
+            # Until we find either kind of scheduled run, reuse the next history
+            # page: an event=schedule lookup would miss fallback dispatches.
+            if scheduled and last_possible_end < completed_at(latest):
+                if problems.get(scheduled["conclusion"]) != "error":
                     break
                 scheduled_at = completed_at(scheduled)
                 if last_possible_end < max(scheduled_at, success_at or scheduled_at):
@@ -155,26 +158,26 @@ def check_pipeline(name, repo, token, now):
         since = timestamp(clock["created_at"]) if clock else oldest_seen
         age = now - since if scheduled else None
         if age is None or age > timedelta(hours=STALE_HOURS):
-            timing = Row(name, "error", f"No non-cancelled completed scheduled run created in the last {STALE_HOURS} hours")
+            timing = Row(name, "error", f"No non-cancelled completed scheduled or fallback run created in the last {STALE_HOURS} hours")
         elif age > timedelta(hours=MISSED_HOURS):
-            timing = Row(name, "warning", f"No non-cancelled completed scheduled run created in the last {MISSED_HOURS} hours")
+            timing = Row(name, "warning", f"No non-cancelled completed scheduled or fallback run created in the last {MISSED_HOURS} hours")
         elif clock is None:
-            timing = Row(name, "unknown", "No non-cancelled completed scheduled run yet")
+            timing = Row(name, "unknown", "No non-cancelled completed scheduled or fallback run yet")
         else:
-            timing = Row(name, "ok", f"Scheduled run created {clock['created_at']}")
+            timing = Row(name, "ok", f"Scheduled or fallback run created {clock['created_at']}")
         rows.insert(0, timing)
 
         if latest:
             newer = scheduled is None or completed_at(latest) >= completed_at(scheduled)
-            if newer and latest["event"] != "schedule" and latest["conclusion"] in problems:
+            if newer and not is_scheduled(latest) and latest["conclusion"] in problems:
                 status = "warning" if scheduled and scheduled["conclusion"] == "success" else problems[latest["conclusion"]]
                 rows.append(Row(name, status, f"{latest['event']} run {latest['conclusion']}: {latest['html_url']}"))
 
         if scheduled is None:
-            outcome = Row(name, "unknown", "No completed scheduled run yet")
+            outcome = Row(name, "unknown", "No completed scheduled or fallback run yet")
         else:
             result = scheduled["conclusion"]
-            outcome = Row(name, problems.get(result, "ok"), f"Scheduled run {result}: {scheduled['html_url']}")
+            outcome = Row(name, problems.get(result, "ok"), f"Scheduled or fallback run {result}: {scheduled['html_url']}")
             if outcome.status == "error" and success and success_at >= completed_at(scheduled):
                 outcome = Row(name, "ok", f"Recovered by successful {success['event']} run: {success['html_url']}")
     except (CheckError, KeyError, ValueError, TypeError) as exc:

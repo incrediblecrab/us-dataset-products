@@ -17,7 +17,7 @@ The Supreme Court pipeline was first published on GitHub on September 26, 2026, 
 
 ## Health check
 
-At 03:07, 09:07, 15:07 and 21:07 UTC, [`health-check`](.github/workflows/health-check.yml) checks the six publishing workflows and twelve datasets. It measures the schedule gap from the creation of the latest completed, non-cancelled scheduled run. More than 35 hours gives a warning; more than 59 hours (two daily slots plus 11 hours for observed delays) triggers GitHub's failure email. Cancellations do not reset this clock. If the only scheduled runs were cancelled, the check reports any gap the history proves; otherwise the age is unknown and the cancellation warns.
+At 03:07, 09:07, 15:07 and 21:07 UTC, [`health-check`](.github/workflows/health-check.yml) checks the six publishing workflows and twelve datasets. Runs dispatched with `trigger=fallback` count as scheduled runs; other dispatches do not. The check measures the schedule gap from the creation of the latest completed, non-cancelled scheduled run. More than 35 hours gives a warning; more than 59 hours (two daily slots plus 11 hours for observed delays) triggers GitHub's failure email. Cancellations do not reset this clock. If the only scheduled runs were cancelled, the check reports any gap the history proves; otherwise the age is unknown and the cancellation warns.
 
 If the latest completed scheduled run failed or timed out, a success from any event recovers it only if it finished at or after the scheduled run (`updated_at`), even if it was created earlier. Without that recovery the check fails. If the latest completion is a non-scheduled failure or timeout at or after the schedule's completion, the check names that run: it warns if the schedule succeeded and errors otherwise.
 
