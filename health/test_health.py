@@ -4,7 +4,7 @@ import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
@@ -31,34 +31,54 @@ def workflow_api(monkeypatch, runs):
         query = parse_qs(parts.query)
         matches = [r for r in runs if all(r[k] in query[k] for k in ("status", "event") if k in query)]
         matches.sort(key=lambda r: r["created_at"], reverse=True)
-        return {"workflow_runs": matches[:int(query["per_page"][0])]}, None
+        size = int(query["per_page"][0])
+        page = int(query.get("page", ["1"])[0])
+        end = page * size
+        query["page"] = [str(page + 1)]
+        more = parts._replace(query=urlencode(query, doseq=True)).geturl() if end < len(matches) else None
+        return {"workflow_runs": matches[end - size:end]}, more
 
     monkeypatch.setattr(health, "fetch", fetch)
 
 
-def run(at, event="schedule", conclusion="success"):
-    return {"created_at": at.isoformat(), "event": event, "status": "completed" if conclusion else "in_progress",
+def run(at, event="schedule", conclusion="success", *, updated_at=None):
+    return {"created_at": at.isoformat(), "updated_at": (updated_at or at).isoformat(),
+            "event": event, "status": "completed" if conclusion else "in_progress",
             "conclusion": conclusion, "html_url": "https://example.org/runs/" + str(int(at.timestamp()))}
 
 
-@pytest.mark.parametrize(("conclusion", "status"), [("failure", "error"), ("timed_out", "error"), ("cancelled", "warning"), ("success", "ok")])
+@pytest.mark.parametrize(("conclusion", "status"), [("failure", "error"), ("timed_out", "error"), ("cancelled", "warning"), ("success", None)])
 def test_latest_completed_run(monkeypatch, conclusion, status):
-    completed = run(NOW - timedelta(hours=1), "workflow_dispatch", conclusion)
-    workflow_api(monkeypatch, [run(NOW, conclusion=None), completed, run(NOW - timedelta(hours=6), conclusion="failure")])
-    outcome, schedule = health.check_pipeline("fed-pipeline", "test/repo", "test-token", NOW)
-    assert outcome.status == status
-    assert conclusion in outcome.detail and completed["html_url"] in outcome.detail
+    dispatch = run(NOW - timedelta(hours=1), "workflow_dispatch", conclusion)
+    scheduled = run(NOW - timedelta(hours=6), conclusion="failure")
+    workflow_api(monkeypatch, [run(NOW, conclusion=None), dispatch, scheduled])
+    outcome, schedule, *other = health.check_pipeline("fed-pipeline", "test/repo", "test-token", NOW)
+    if conclusion == "success":
+        assert outcome.status == "ok"
+        assert "success" in outcome.detail and dispatch["html_url"] in outcome.detail
+    else:
+        assert outcome.status == "error"
+        assert "failure" in outcome.detail and scheduled["html_url"] in outcome.detail
     assert schedule.status == "ok"
+    if status is None:
+        assert not other
+    else:
+        [row] = other
+        assert row.status == status
+        assert conclusion in row.detail and dispatch["html_url"] in row.detail
 
 
-@pytest.mark.parametrize(("age", "status"), [(timedelta(hours=35), "ok"), (timedelta(hours=35, seconds=1), "error"), (None, "error")])
+@pytest.mark.parametrize(("age", "status"), [
+    (timedelta(hours=35), "ok"), (timedelta(hours=35, seconds=1), "warning"),
+    (timedelta(hours=59, seconds=1), "error"), (None, "error"),
+])
 def test_manual_and_in_progress_runs_cannot_mask_missed_schedule(monkeypatch, age, status):
     runs = [run(NOW, "workflow_dispatch"), run(NOW, conclusion=None)]
     if age:
         runs.append(run(NOW - age))
     workflow_api(monkeypatch, runs)
     outcome, schedule = health.check_pipeline("fed-pipeline", "test/repo", "test-token", NOW)
-    assert outcome.status == "ok"
+    assert outcome.status == ("ok" if age is not None else "unknown")
     assert schedule.status == status
 
 

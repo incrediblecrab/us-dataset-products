@@ -16,8 +16,8 @@ from urllib.request import Request, urlopen
 
 SCHEDULE_HOURS = 24  # The publishing workflows run daily, "37 12 * * *".
 LATE_HOURS = 11  # GitHub started daily runs 5.8 to 10.1 hours late on November 9-22, 2026.
-MISSED_HOURS = SCHEDULE_HOURS + LATE_HOURS  # Allow one slot plus GitHub's observed delay.
-STALE_HOURS = 2 * SCHEDULE_HOURS + LATE_HOURS  # Allow two slots plus the same delay for a complete listing.
+MISSED_HOURS = SCHEDULE_HOURS + LATE_HOURS  # Warn after one slot plus GitHub's observed delay.
+STALE_HOURS = 2 * SCHEDULE_HOURS + LATE_HOURS  # A missed slot can recover at the next one; allow it the same delay.
 # How often a dataset's manifest is rewritten when nothing changed: every run unless listed. The CRS papers' and the Beige Book's probes reread every list only once their last complete listing is 24 hours old; local laws writes only when its data changes, so it never shows a newer build or listing time on its own. The cases builder records its last complete run as last_complete_at.
 REFRESH_HOURS = {"incrediblecrab/us-crs-research-papers": 24, "incrediblecrab/us-federal-reserve-beige-book": 24, "incrediblecrab/us-local-laws": None}
 
@@ -86,26 +86,100 @@ def timestamp(value):
 
 
 def check_pipeline(name, repo, token, now):
-    url = f"https://api.github.com/repos/{repo}/actions/workflows/{name}.yml/runs?status=completed&per_page=1"
+    url = f"https://api.github.com/repos/{repo}/actions/workflows/{name}.yml/runs"
+    problems = {"failure": "error", "timed_out": "error", "cancelled": "warning"}
+
+    def pages(query=""):
+        page = 1
+        while True:
+            data, more = fetch(f"{url}?per_page=100&page={page}{query}", token)
+            yield data["workflow_runs"], more
+            if not more:
+                return
+            page += 1
+
+    def completed_at(run):
+        return timestamp(run["updated_at"])
+
     rows = []
+    # A status-filtered search is capped at 1,000 runs.
+    history = pages()
     try:
-        data, _ = fetch(url, token)
-        if runs := data["workflow_runs"]:
-            run = runs[0]
-            result = run["conclusion"]
-            status = {"failure": "error", "timed_out": "error", "cancelled": "warning"}.get(result, "ok")
-            rows.append(Row(name, status, f"{result}: {run['html_url']}"))
-        else:
-            rows.append(Row(name, "ok", "No completed run yet"))
-        data, _ = fetch(f"{url}&event=schedule", token)
-        runs = data["workflow_runs"]
-        if not runs or now - timestamp(runs[0]["created_at"]) > timedelta(hours=MISSED_HOURS):
-            rows.append(Row(name, "error", f"No completed scheduled run created in the last {MISSED_HOURS} hours"))
-        else:
-            rows.append(Row(name, "ok", f"Scheduled run created {runs[0]['created_at']}"))
+        batch, more = next(history)
     except (CheckError, KeyError, ValueError, TypeError) as exc:
-        rows.append(Row(name, "error", f"Cannot check workflow: {exc}"))
-    return rows
+        rows.append(Row(name, "error", f"Cannot check latest completed run: {exc}"))
+        batch, more = [], False
+
+    try:
+        scheduled = clock = latest = success = None
+        latest_key = success_at = None
+        oldest_seen = now
+        while True:
+            for run in batch:
+                if run["status"] != "completed":
+                    continue
+                if run["event"] == "schedule":
+                    scheduled = scheduled or run
+                    if run["conclusion"] != "cancelled":
+                        clock = clock or run
+                finished = completed_at(run)
+                # A non-scheduled run tied with the schedule still counts as newer.
+                key = finished, run["event"] != "schedule"
+                if latest_key is None or key > latest_key:
+                    latest, latest_key = run, key
+                if run["conclusion"] == "success" and (success_at is None or finished > success_at):
+                    success, success_at = run, finished
+            if batch:
+                oldest_seen = timestamp(batch[-1]["created_at"])
+
+            # Pages are ordered by creation. A re-run can start up to 30 days
+            # after creation, and an attempt can take up to 35 more days.
+            last_possible_end = oldest_seen + timedelta(days=30 + 35)
+            if not more or (latest and last_possible_end < completed_at(latest)):
+                if scheduled is None and (more or rows):
+                    for matches, _ in pages("&status=completed&event=schedule"):
+                        if matches:
+                            scheduled = scheduled or matches[0]
+                            clock = next((run for run in matches if run["conclusion"] != "cancelled"), None)
+                            oldest_seen = min(oldest_seen, timestamp(matches[-1]["created_at"]))
+                        if clock or now - oldest_seen > timedelta(hours=STALE_HOURS):
+                            break
+                if not more or scheduled is None or problems.get(scheduled["conclusion"]) != "error":
+                    break
+                scheduled_at = completed_at(scheduled)
+                if last_possible_end < max(scheduled_at, success_at or scheduled_at):
+                    break
+            batch, more = next(history)
+
+        # With only cancellations there is no age yet, but the history can prove a minimum gap.
+        since = timestamp(clock["created_at"]) if clock else oldest_seen
+        age = now - since if scheduled else None
+        if age is None or age > timedelta(hours=STALE_HOURS):
+            timing = Row(name, "error", f"No non-cancelled completed scheduled run created in the last {STALE_HOURS} hours")
+        elif age > timedelta(hours=MISSED_HOURS):
+            timing = Row(name, "warning", f"No non-cancelled completed scheduled run created in the last {MISSED_HOURS} hours")
+        elif clock is None:
+            timing = Row(name, "unknown", "No non-cancelled completed scheduled run yet")
+        else:
+            timing = Row(name, "ok", f"Scheduled run created {clock['created_at']}")
+        rows.insert(0, timing)
+
+        if latest:
+            newer = scheduled is None or completed_at(latest) >= completed_at(scheduled)
+            if newer and latest["event"] != "schedule" and latest["conclusion"] in problems:
+                status = "warning" if scheduled and scheduled["conclusion"] == "success" else problems[latest["conclusion"]]
+                rows.append(Row(name, status, f"{latest['event']} run {latest['conclusion']}: {latest['html_url']}"))
+
+        if scheduled is None:
+            outcome = Row(name, "unknown", "No completed scheduled run yet")
+        else:
+            result = scheduled["conclusion"]
+            outcome = Row(name, problems.get(result, "ok"), f"Scheduled run {result}: {scheduled['html_url']}")
+            if outcome.status == "error" and success and success_at >= completed_at(scheduled):
+                outcome = Row(name, "ok", f"Recovered by successful {success['event']} run: {success['html_url']}")
+    except (CheckError, KeyError, ValueError, TypeError) as exc:
+        outcome = Row(name, "error", f"Cannot check workflow: {exc}")
+    return [outcome, *rows]
 
 
 def manifest_paths(dataset):
