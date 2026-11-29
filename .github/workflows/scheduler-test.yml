@@ -1,0 +1,26 @@
+name: scheduler-test
+
+on:
+  push:
+    branches: [main]
+    paths: ['scheduler/**', '.github/workflows/scheduler-test.yml']
+  pull_request:
+    paths: ['scheduler/**', '.github/workflows/scheduler-test.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: scheduler
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238  # v6.2.0
+        with:
+          node-version: "26"
+      - run: node --test

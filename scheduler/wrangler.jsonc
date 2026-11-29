@@ -1,0 +1,9 @@
+{
+  // GITHUB_TOKEN is a secret set with `wrangler secret put GITHUB_TOKEN`, never in this file.
+  "name": "us-dataset-products-scheduler",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "triggers": { "crons": ["30 23 * * *", "30 11 * * *"] },
+  "vars": { "REPO": "incrediblecrab/us-dataset-products", "MODE": "log" },
+  "observability": { "enabled": true }
+}
