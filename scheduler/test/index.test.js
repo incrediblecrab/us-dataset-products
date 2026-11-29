@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import worker, { runScheduled, WORKFLOWS } from "../src/index.js";
+import worker, { runScheduled, workflowChecks, WORKFLOWS } from "../src/index.js";
 
 const ENV = { REPO: "owner/repo", GITHUB_TOKEN: "not-a-real-token", MODE: "dispatch" };
 const API = `https://api.github.com/repos/${ENV.REPO}`;
@@ -207,4 +207,15 @@ test("the publishing workflows match health/health.py PIPELINES", async () => {
   assert.ok(tuple, "Expected to find the PIPELINES tuple");
   const names = [...tuple[1].matchAll(/["']([^"']+)["']/g)].map(match => match[1]);
   assert.deepEqual(WORKFLOWS, [...names.map(name => `${name}.yml`), "health-check.yml"]);
+});
+
+
+test("12:40 checks the six publishing workflows against the same-day 12:37 slot and not health-check", () => {
+  const checks = workflowChecks({ cron: "40 12 * * *", scheduledTime: Date.parse("2026-12-01T12:40:00Z") });
+  assert.deepEqual(checks.map(check => check.workflow), WORKFLOWS.filter(workflow => workflow !== "health-check.yml"));
+  assert.ok(checks.every(check => check.since === "2026-12-01T12:37:00Z"));
+});
+
+test("an unknown cron is rejected", () => {
+  assert.throws(() => workflowChecks({ cron: "0 0 * * *", scheduledTime: Date.parse("2026-12-01T00:00:00Z") }), /Unknown scheduler cron/);
 });

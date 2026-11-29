@@ -23,11 +23,11 @@ If the latest completed scheduled run failed or timed out, a success from any ev
 
 Each dataset's newest recorded build commit must be in `HEAD`'s history and match its pipeline folder, and each last complete listing must be recent. The limit is how often the dataset is rewritten when nothing changed, plus one daily slot and 11 hours of delay: 59 hours, the same for datasets rewritten every run and for the CRS research papers and the Beige Book, whose probes reread every list once a day. `us-local-laws` is rewritten only when its data changes, so an older build is a warning and its freshness is its workflow runs. A listing past its limit is a warning, not a failure, while its newest run finished within the limit holding pages: a Supreme Court page that lost its document links is held to keep its stored files, and the hold keeps the last complete listing's time. A cancelled run or a dataset without a recorded commit gives a warning; stale data, old code past its limit, or an unreadable API or manifest fails the check. Thresholds are in `health/health.py`.
 
-## Fallback scheduler
+## Cloudflare scheduler
 
-GitHub Actions remains the primary scheduler. From October 20 to November 28, 2026, runs started 3.6 to 10.1 hours late: a daily cron fired late for all 34 of 34 slots, a four-a-day cron fired for only 9 of 20 slots, and the four-a-day health check fired for only 13 of 26.
+A Cloudflare Worker is the main clock and GitHub Actions' own schedule is the backup. From October 20 to November 28, 2026, runs started 3.6 to 10.1 hours late: a daily cron fired late for all 34 of 34 slots, a four-a-day cron fired for only 9 of 20 slots, and the four-a-day health check fired for only 13 of 26.
 
-At 23:30 UTC, the [`scheduler/` Cloudflare Worker](scheduler/CLAUDE.md) checks each publishing workflow for any run created since 12:37 UTC that day. At both 11:30 and 23:30 UTC it checks for a health-check run in the last 13 hours. Only a workflow with no run in its window gets a fallback dispatch on `main`. The Worker starts in log mode, reporting those decisions without writing to GitHub. It needs a fine-grained GitHub token stored as the Cloudflare `GITHUB_TOKEN` secret. Before enabling dispatch, the target workflows must accept the `trigger` input.
+At 12:40 UTC the [`scheduler/` Cloudflare Worker](scheduler/CLAUDE.md) starts each publishing workflow that has no run created since 12:37 UTC that day, and at 23:30 UTC it repeats that check as a safety net. At 11:30 and 23:30 UTC it starts health-check if none ran in the last 13 hours. It dispatches on `main` with `trigger=fallback`, so its runs are named "<workflow> (fallback scheduler)", and the health check counts them as scheduled runs. GitHub's late scheduled run usually runs each pipeline a second time; the pipelines probe or compare before they write. The Worker reads a GitHub token from its Cloudflare `GITHUB_TOKEN` secret.
 
 ## Publishing
 

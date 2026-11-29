@@ -1,4 +1,5 @@
 const HEALTH_CHECK = "health-check.yml";
+const MAIN = "40 12 * * *";
 const EVENING = "30 23 * * *";
 const MORNING = "30 11 * * *";
 const HOUR = 60 * 60 * 1000;
@@ -15,10 +16,12 @@ export const WORKFLOWS = [
 ];
 
 export function workflowChecks({ cron, scheduledTime }) {
-  if (cron !== EVENING && cron !== MORNING) throw new Error("Unknown scheduler cron");
+  if (cron !== MAIN && cron !== EVENING && cron !== MORNING) throw new Error("Unknown scheduler cron");
   const day = new Date(scheduledTime).toISOString().slice(0, 10);
   const healthSince = new Date(scheduledTime - 13 * HOUR).toISOString().slice(0, 19) + "Z";
-  return (cron === EVENING ? WORKFLOWS : [HEALTH_CHECK]).map(workflow => ({
+  // 12:40 starts every publishing workflow that has not run since its 12:37 slot (GitHub has never started one that early); 23:30 repeats that check as a safety net and also covers health-check, which 11:30 covers alone.
+  const targets = cron === MAIN ? WORKFLOWS.filter(workflow => workflow !== HEALTH_CHECK) : cron === EVENING ? WORKFLOWS : [HEALTH_CHECK];
+  return targets.map(workflow => ({
     workflow,
     since: workflow === HEALTH_CHECK ? healthSince : `${day}T12:37:00Z`,
   }));
