@@ -1,5 +1,5 @@
 # Scheduled daily at 12:37 UTC. GitHub starts scheduled runs late and sometimes drops them. From November 9 to 22, 2026 it started this repository's daily runs 5.8 to 10.1 hours after 12:37 UTC.
-# Probe with one API request for the product count and the newest product, and one read of the dataset's metadata, whose card carries the lease, backoff and listing state from the manifest (downloading manifest.json itself would count as a dataset download). When the probe says a sync is needed, sync within the time budget; after a sync that committed, verify the Hub against the manifest and the API, and squash long history. A sync that ran out of budget while still fetching starts the next run itself.
+# Probe with one API request for the product count and the newest product, and one read of the dataset's metadata, whose card carries the lease, backoff and listing state from the manifest (downloading manifest.json itself would count as a dataset download). When the probe says a sync is needed, sync within the time budget; after a sync that committed, squash long history only if verification against both the manifest and the API passed. A sync that ran out of budget while still fetching starts the next run itself.
 # Writes to Hugging Face use Trusted Publishing: with `id-token: write`, the CLI sets HF_OIDC_RESOURCE from its --repo, so no Hugging Face token is stored anywhere. The only secret is the api.data.gov key.
 name: crs-pipeline
 
@@ -64,6 +64,7 @@ jobs:
           set -o pipefail
           python -m crs_products run ${BUDGET:+--budget-minutes "$BUDGET"} $EXTRA_ARGS | tee run.json
       - name: Verify against the manifest and the API
+        id: verify
         if: ${{ !inputs.args && steps.sync.outputs.commits > 0 }}
         env:
           DATA_GOV_API_KEY: ${{ secrets.DATA_GOV_API_KEY }}
@@ -71,7 +72,7 @@ jobs:
           set -o pipefail
           python -m crs_products verify --live | tee verify.json
       - name: Squash long history
-        if: ${{ !inputs.args && steps.sync.outputs.commits > 0 }}
+        if: ${{ steps.verify.outputs.live_verified == 'true' }}
         run: python -m crs_products squash
       - name: Summary
         if: ${{ !cancelled() }}

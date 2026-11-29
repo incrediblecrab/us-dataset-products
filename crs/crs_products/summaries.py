@@ -16,7 +16,9 @@ from datetime import datetime, timedelta, timezone
 
 import pyarrow as pa
 
+from .http import Unavailable
 from .pipeline import CLEAN_STOPS, FATAL, MANIFEST_VERSION, MAX_REMOVED_SHARE, MIN_REMOVED_GUARD, REPUBLISH_HOURS, RUNS_KEPT, SCHEDULE_HOURS, STAMP, age_hours, flush, new_manifest, other_writer, utcnow
+from .source import read_page
 from .store import Superseded, write_parquet
 from .text import html_text, tidy
 
@@ -156,8 +158,17 @@ class SummariesSource:
             params["toDateTime"] = hi
         if sort:
             params["sort"] = sort
-        data = self.fetcher.json(f"{API}{path}", params=params) or {}
-        return int((data.get("pagination") or {}).get("count") or 0), [item for item in data.get("summaries") or [] if isinstance(item, dict)]
+
+        def valid(body):
+            pagination, items = body.get("pagination"), body.get("summaries")
+            if not isinstance(pagination, dict) or not isinstance(items, list):
+                return False
+            count = pagination.get("count")
+            return type(count) is int and count >= 0 and (count != 0 or not items)
+
+        data = read_page(self.fetcher, f"{API}{path}", params, valid, Unavailable,
+                         f"invalid summaries listing response for {path} at offset {offset}: expected a nonnegative integer count and a summaries list, empty for count zero")
+        return data["pagination"]["count"], [item for item in data["summaries"] if isinstance(item, dict)]
 
     def head(self):
         """One request: how many summaries the API lists, and the newest updateDate. Only the date, not which summary: summaries that share it come first in no fixed order."""
@@ -233,8 +244,16 @@ class SummariesSource:
     def exists(self, uid):
         """Whether the bill's own summaries still include this one."""
         congress, bill_type, number, version = uid.split("-", 3)
-        data = self.fetcher.json(f"{API}/bill/{congress}/{bill_type}/{number}/summaries", params={"format": "json", "limit": PAGE})
-        return any(item.get("versionCode") == version for item in (data or {}).get("summaries") or [])
+        path = f"/bill/{congress}/{bill_type}/{number}/summaries"
+
+        def valid(body):
+            items, pagination = body.get("summaries"), body.get("pagination")
+            count = pagination.get("count") if isinstance(pagination, dict) else None
+            return isinstance(items, list) and not (not items and type(count) in (int, float) and count > 0)
+
+        data = read_page(self.fetcher, f"{API}{path}", {"format": "json", "limit": PAGE}, valid, Unavailable,
+                         f"invalid bill summaries response for {path}: expected a summaries list, nonempty for a positive count", allow_404=True)
+        return data is not None and any(item.get("versionCode") == version for item in data["summaries"] if isinstance(item, dict))
 
 
 class _Run:

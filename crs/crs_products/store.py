@@ -21,6 +21,8 @@ import pyarrow.parquet as pq
 from huggingface_hub import CommitOperationAdd, DatasetCard, HfApi, HfFileSystem, hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError, LocalEntryNotFoundError, RemoteEntryNotFoundError
 
+from .http import _retry_after
+
 SCHEMA = pa.schema([
     ("id", pa.string()),
     ("content_type", pa.string()),
@@ -46,7 +48,8 @@ CARD = "README.md"
 ROW_GROUP_BYTES = 64 << 20
 # A Hub call that is retried (a commit, a read, the Trusted Publishing token trade a writer's first read makes) is tried this many times, waiting retry_delay between tries.
 HUB_ATTEMPTS = 4
-RETRYABLE = (408, 429, 500, 502, 503, 504)
+BUSY_STATUSES = (429, 500, 502, 503, 504)
+RETRYABLE = (408, *BUSY_STATUSES)
 # Failures with no HTTP status that are still a busy Hub or network, so they are retried as well: a dropped connection or timeout, and a README check answered with a page that is not JSON. huggingface_hub 1.32.0 parses the validate-yaml body before it checks the status, so a busy Hub raises JSONDecodeError there, before anything is uploaded; the Fed scheduled run of September 27, 2026 stopped on one.
 TRANSIENT = (httpx.TransportError, json.JSONDecodeError)
 # Measured September 23, 2026 on a scratch dataset: a commit whose parent_commit is no longer the branch head answers 412 Precondition Failed.
@@ -58,9 +61,16 @@ log = logging.getLogger("crs_products")
 
 def retry_delay(error, attempt):
     """Seconds to wait before trying a failed Hub call again, or None when it must be raised: its last attempt, or an HTTP status that is not RETRYABLE (a 404 for a file that does not exist, a refused token trade). Called with an HfHubHTTPError or a TRANSIENT failure."""
-    if attempt == HUB_ATTEMPTS - 1 or (isinstance(error, HfHubHTTPError) and failure(error) not in RETRYABLE):
+    if attempt == HUB_ATTEMPTS - 1:
         return None
-    return 60 * (attempt + 1)
+    delay = 60 * (attempt + 1)
+    if isinstance(error, HfHubHTTPError):
+        status = failure(error)
+        if status not in RETRYABLE:
+            return None
+        if status == 429:
+            return max(delay, _retry_after(error.response, default=delay, cap=180))
+    return delay
 
 
 def failure(error):

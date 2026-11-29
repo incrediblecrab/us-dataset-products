@@ -10,11 +10,12 @@ import json
 import logging
 import re
 import time
+from functools import partial
 from urllib.parse import quote
 
 import httpx
 
-from .http import Blocked
+from .http import Blocked, Fetcher
 from .text import html_text, pdf_text, summary_text, tidy
 
 API = "https://api.congress.gov/v3"
@@ -22,7 +23,7 @@ PAGE = 250
 LISTING_ATTEMPTS = 3
 # Congress.gov orders the listing by updateDate, and products that share one (archived products restamped 2025-09-08T11:20:24Z, for one) come back in a different order on each page request. Offset paging then serves some of them twice and others never: on November 9, 2026 all 21 passes over 2.5 hours came up 10 or 11 distinct IDs short of the advertised 14,239, and on November 10 two passes ten minutes apart each returned exactly the advertised 14,239 rows with the same 11 IDs twice and 11 stored products absent, which the detail API still served. A pass that served exactly the advertised count, with stable counts and head, and no more duplicates than this share of the count, is complete: the sync confirms each stored product it omits through the detail API, and a new product it hides is listed by a later run.
 DUPLICATE_SHARE = 0.002
-# A listing page that is not a listing (a 404, or a body without pagination or CRSReports) is asked again this many times, waiting this many seconds times the attempt number: one such page ended the scheduled verification of November 9, 2026 between two that answered.
+# Total attempts for a missing or malformed API page. One such page ended the scheduled verification of November 9, 2026 between two that answered.
 PAGE_ATTEMPTS = 3
 PAGE_RETRY_SECONDS = 30
 NO_TEXT = {"text": None, "text_source": None, "text_url": None, "text_sha256": None}
@@ -31,6 +32,39 @@ log = logging.getLogger("crs_products")
 
 class IncompleteListing(RuntimeError):
     """The source listing cannot support a complete sync or an exact comparison."""
+
+
+class InvalidListingPage(ValueError):
+    """No attempt returned a products listing page."""
+
+
+def read_page(fetcher, url, params, valid, error_type, message, *, allow_404=False):
+    """Retry until valid accepts a JSON object, or raise error_type. With allow_404, a missing page returns None."""
+    read_json, not_found = fetcher.json, None
+    if allow_404 and isinstance(fetcher, Fetcher):
+        # JSON-only readers use None for a 404. Over HTTP, distinguish it from a 200 containing JSON null.
+        not_found = object()
+        read_json = partial(read_json, not_found=not_found)
+    for attempt in range(1, PAGE_ATTEMPTS + 1):
+        try:
+            data = read_json(url, params=params)
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            detail = type(error).__name__
+        else:
+            if allow_404 and data is not_found:
+                return None
+            if isinstance(data, dict):
+                if valid(data):
+                    return data
+                detail = f"keys {sorted(data)[:5]}"
+            elif data is None:
+                detail = "JSON null" if allow_404 else "HTTP 404 or JSON null"
+            else:
+                detail = type(data).__name__
+        if attempt == PAGE_ATTEMPTS:
+            raise error_type(f"{message} ({detail}, {attempt} attempts)")
+        log.warning("%s (%s); asking again (attempt %d of %d)", message, detail, attempt + 1, PAGE_ATTEMPTS)
+        time.sleep(PAGE_RETRY_SECONDS * attempt)
 
 
 def listing_summary(head, items):
@@ -85,15 +119,11 @@ class CrsSource:
         self.html_blocked = None
 
     def page(self, offset):
-        for attempt in range(1, PAGE_ATTEMPTS + 1):
-            data = self.fetcher.json(f"{API}/crsreport", params={"format": "json", "limit": PAGE, "offset": offset})
-            if isinstance(data, dict) and isinstance(data.get("pagination"), dict) and isinstance(data.get("CRSReports"), list):
-                break
-            got = "HTTP 404" if data is None else f"keys {sorted(data)[:5]}" if isinstance(data, dict) else type(data).__name__
-            if attempt == PAGE_ATTEMPTS:
-                raise ValueError(f"invalid CRS listing response at offset {offset}: missing pagination or CRSReports ({got}, {attempt} attempts)")
-            log.warning("invalid CRS listing response at offset %d (%s); asking again (attempt %d of %d)", offset, got, attempt + 1, PAGE_ATTEMPTS)
-            time.sleep(PAGE_RETRY_SECONDS * attempt)
+        data = read_page(
+            self.fetcher, f"{API}/crsreport", {"format": "json", "limit": PAGE, "offset": offset},
+            lambda body: isinstance(body.get("pagination"), dict) and isinstance(body.get("CRSReports"), list),
+            InvalidListingPage, f"invalid CRS listing response at offset {offset}: expected pagination and CRSReports",
+        )
         count, items = data["pagination"].get("count"), data["CRSReports"]
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             raise ValueError("invalid CRS listing count")

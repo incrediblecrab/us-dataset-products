@@ -31,7 +31,7 @@ class Blocked(RuntimeError):
 
 
 class Unavailable(RuntimeError):
-    """Server errors or network failures outlasted every retry."""
+    """The source could not serve a usable response within the retry limit."""
 
 
 class Fetcher:
@@ -99,10 +99,10 @@ class Fetcher:
             return response
         raise last_error
 
-    def json(self, url, params=None):
+    def json(self, url, params=None, *, not_found=None):
         response = self.get(url, params=params, headers={"Accept": "application/json"})
         if response.status_code == 404:
-            return None
+            return not_found
         response.raise_for_status()
         return response.json()
 
@@ -110,6 +110,9 @@ class Fetcher:
         self.client.close()
 
 
-def _retry_after(response, default):
+def _retry_after(response, default, cap=3600):
     value = response.headers.get("Retry-After", "")
-    return min(3600, int(value)) if value.isdigit() else default
+    if not value.isascii() or not value.isdigit():
+        return default
+    value = value.lstrip("0") or "0"
+    return cap if len(value) > 6 else min(cap, int(value))

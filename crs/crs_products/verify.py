@@ -3,9 +3,9 @@
 import math
 from collections import Counter
 
-from .http import Unavailable
+from .http import QuotaExhausted, Unavailable
 from .pipeline import MAX_ATTEMPTS
-from .source import listing_problem, listing_summary
+from .source import InvalidListingPage, listing_problem, listing_summary
 from .store import partition_of, partition_path
 
 # A complete partition may differ from a live listing by this much: products published or removed since the last run.
@@ -65,14 +65,18 @@ def verify(store, source=None, partition_of=partition_of, tally="text_source", l
         f"{tally}s": dict(sorted(tallies.items())),
     }
     if source is not None:
-        # A source that stays unreachable through every retry says nothing about what the Hub holds, so it is a warning and the checks against the manifest decide; a run stopped by the same outage passes until cli.OUTAGE_GRACE_HOURS, and would otherwise fail here instead.
+        # A source that cannot supply a listing says nothing about what the Hub holds. Discard only the unfinished live comparison; the checks against the manifest still decide.
         before = len(problems)
+        report["live_complete"] = False
         try:
             report["live"] = (live or live_diff)(manifest, stored, source, problems, partition_of)
-        except Unavailable as error:
+        except (Unavailable, QuotaExhausted, InvalidListingPage) as error:
             del problems[before:]
             report["live"] = {"status": "unavailable", "error": str(error)}
-            report["live"]["warning"] = f"live comparison skipped: {Unavailable.__name__}: {error}"
+            report["live"]["warning"] = f"live comparison skipped: {type(error).__name__}: {error}"
+        else:
+            # An incomplete listing returns a warning instead of a comparison.
+            report["live_complete"] = "warning" not in report["live"]
         if report["live"].get("warning"):
             report["warnings"] = [report["live"]["warning"]]
     report["problems"] = problems

@@ -25,8 +25,8 @@ WORKFLOW = WORKFLOWS / "crs-pipeline.yml"
 # Each workflow, the dataset its commands name, and the commands it runs.
 DATASETS = {"crs-pipeline.yml": "products", "crs-summaries.yml": "summaries", "crs-constitution.yml": "constitution"}
 COMMANDS = {"crs-pipeline.yml": {"run", "probe", "verify", "squash"}, "crs-summaries.yml": {"run", "verify", "squash"}, "crs-constitution.yml": {"run", "verify", "squash"}}
-# What each command writes to $GITHUB_OUTPUT. The probe and run tests check the commands against this, and the workflow test checks the workflow's if: expressions against it.
-OUTPUTS = {"probe": {"needed"}, "run": {"commits", "more"}}
+# What each command writes to $GITHUB_OUTPUT; the workflow test checks its if: expressions against this contract.
+OUTPUTS = {"probe": {"needed"}, "run": {"commits", "more"}, "verify": {"live_verified"}}
 
 
 @pytest.fixture
@@ -175,7 +175,7 @@ def hours_ago(hours):
     ("Unavailable: HTTP 503 from api.congress.gov/v3/summaries", cli.OUTAGE_GRACE_HOURS - 1, 0),
     ("Unavailable: HTTP 503 from api.congress.gov/v3/summaries", cli.OUTAGE_GRACE_HOURS + 1, 1),
     ("Unavailable: HTTP 503 from api.congress.gov/v3/summaries", None, 1),
-    ("QuotaExhausted: 429 from api.congress.gov", 1, 1),
+    ("QuotaExhausted: 429 from api.congress.gov", 1, 0),
     ("Blocked: bot challenge at www.congress.gov/x.pdf", 1, 1),
     ("RuntimeError: Unavailable: not a source outage", 1, 1),
 ])
