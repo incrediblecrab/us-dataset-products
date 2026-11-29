@@ -79,10 +79,16 @@ jobs:
 
           jq -ce '.review[]' pins.json | while IFS= read -r item; do
             title=$(jq -er '.title' <<< "$item")
-            # An exact title match over the open issues: search syntax would read "local-laws:" as a qualifier.
-            url=$(gh issue list --state open --limit 500 --json title,url |
-              jq -r --arg title "$title" 'map(select(.title == $title))[0].url // empty')
-            if [ -z "$url" ]; then
+            # Even the last failed create may have opened the issue. The fourth pass only looks up the exact title.
+            for lookup in 1 2 3 4; do
+              for list_attempt in 1 2 3; do
+                if issues=$(gh issue list --state open --limit 500 --json title,url); then break; fi
+                if [ "$list_attempt" -eq 3 ]; then exit 1; fi
+                sleep "$((10 * list_attempt))"
+              done
+              url=$(jq -r --arg title "$title" 'map(select(.title == $title))[0].url // empty' <<< "$issues")
+              if [ -n "$url" ]; then break; fi
+              if [ "$lookup" -eq 4 ]; then exit 1; fi
               source=$(jq -er '.source' <<< "$item")
               case "$source" in
                 locus) module=locus ;;
@@ -91,8 +97,9 @@ jobs:
               esac
               problem=$(jq -er --arg source "$source" '.problems[$source]' pins.json)
               printf -v body '%s\n\nRun: %s\n\nclose this issue after updating the pin in local_laws/%s.py' "$problem" "$RUN_URL" "$module"
-              url=$(gh issue create --title "$title" --body "$body")
-            fi
+              if url=$(gh issue create --title "$title" --body "$body"); then break; fi
+              if [ "$lookup" -lt 3 ]; then sleep "$((10 * lookup))"; fi
+            done
             echo "::warning::$title: $url"
           done
       - name: Check FEMA freshness
