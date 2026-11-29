@@ -1,5 +1,5 @@
 # Scheduled daily at 12:37 UTC. Minute 37 avoids the start of the hour, which GitHub identifies as busy. GitHub starts scheduled runs late and sometimes drops them; from November 9 to 22, 2026 it started this repository's daily runs 5.8 to 10.1 hours after 12:37 UTC.
-# First assemble the case-centric dataset from the document datasets and the docket pages due for a check, then sync every collection with www.supremecourt.gov within one time budget, in the order sources.COLLECTIONS lists them: each collection reads its listing pages, fetches what is new or changed, and commits to its category's dataset. Each collection still to come keeps --reserve-minutes of the budget, so a long backfill cannot starve the updates after it. Then verify each collection the run changed against its manifest. A run that ran out of budget while files remained starts the next run itself.
+# First assemble the case-centric dataset from the document datasets and the docket pages due for a check, then sync every collection with www.supremecourt.gov within one time budget, in the order sources.COLLECTIONS lists them: each collection reads its listing pages, fetches what is new or changed, and commits to its category's dataset. Each collection still to come keeps --reserve-minutes of the budget, so a long backfill cannot starve the updates after it. Then verify each collection the run changed against its manifest.
 # Writes to Hugging Face use Trusted Publishing: with `id-token: write`, the CLI sets HF_OIDC_RESOURCE to each collection's dataset before writing to it, so no Hugging Face token is stored anywhere. The workflow uses no secret.
 name: scotus-pipeline
 
@@ -134,10 +134,14 @@ jobs:
             if [ -s "$step.json" ]; then { echo "### $step"; echo '```json'; cat "$step.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
           done
 
-  # GitHub starts scheduled runs late, or drops them, when it is busy. A sync that ran out of budget while files remained, or a cases build that ran out of budget, therefore starts the next run instead of waiting, as a backfill of the scanned United States Reports or of the docket pages needs several runs. Only a job that fetched something continues the chain, so a run that makes no progress cannot restart itself forever. The next run syncs every collection: GitHub keeps one waiting run and cancels an older waiting one, so the run started here can replace a waiting scheduled run and must do its work. A job of its own, so the job that parses downloaded pages never holds `actions: write`.
+  # GitHub starts scheduled runs late, or drops them, when it is busy. A sync that ran out of budget while files remained, or a cases build that ran out of budget, therefore starts the next run instead of waiting, as a backfill of the scanned United States Reports or of the docket pages needs several runs. Only a job that fetched something or committed a cases term continues the chain, and neither job may have failed: progress before a failure is not a reason to repeat it. The next run syncs every collection: GitHub keeps one waiting run and cancels an older waiting one, so the run started here can replace a waiting scheduled run and must do its work. A job of its own, so the job that parses downloaded pages never holds `actions: write`.
   continue:
     needs: [cases, sync]
-    if: ${{ !cancelled() && !inputs.args && ((needs.sync.outputs.more == 'true' && needs.sync.outputs.fetched != '0') || (needs.cases.outputs.more == 'true' && needs.cases.outputs.fetched != '0')) }}
+    if: >-
+      ${{ !cancelled() && !inputs.args &&
+      needs.sync.result != 'failure' && needs.cases.result != 'failure' &&
+      ((needs.sync.outputs.more == 'true' && needs.sync.outputs.fetched != '0') ||
+      (needs.cases.outputs.more == 'true' && needs.cases.outputs.fetched != '0')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

@@ -11,16 +11,22 @@ from pathlib import Path
 
 from functools import partial
 
+from huggingface_hub.errors import HfHubHTTPError
+
 from .card import render, render_category, status as collection_status
 from .http import Fetcher
 from .pipeline import CLEAN_STOPS, SUMMARY_COLUMNS, Context, summarize, sync
 from .sources import COLLECTIONS, Listing
-from .store import CARD, HUB_ATTEMPTS, TRANSIENT, failure, partition_path, retry_delay
+from .store import CARD, HUB_ATTEMPTS, RETRYABLE, TRANSIENT, failure, partition_path, retry_delay
 
 ALL = "all"
 # Run counts that mean the dataset now holds something it did not.
 CHANGES = ("added", "replaced", "updated", "delisted", "relisted")
 log = logging.getLogger("scotus_products")
+
+
+class TokenExchangeUnavailable(HfHubHTTPError):
+    """A repo's initial token exchange exhausted its retries on a retryable HTTP status."""
 
 
 def open_store(args, collection, write=False):
@@ -42,7 +48,6 @@ def trusted_publishing(repo_id):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return
     from huggingface_hub import get_token
-    from huggingface_hub.errors import HfHubHTTPError
 
     os.environ["HF_OIDC_RESOURCE"] = f"datasets/{repo_id}"
     for attempt in range(HUB_ATTEMPTS):
@@ -52,6 +57,9 @@ def trusted_publishing(repo_id):
         except (HfHubHTTPError, *TRANSIENT) as error:
             delay = retry_delay(error, attempt)
             if delay is None:
+                status = failure(error)
+                if isinstance(error, HfHubHTTPError) and status in RETRYABLE:
+                    raise TokenExchangeUnavailable(f"token exchange for {repo_id}: HTTP {status} after {attempt + 1} attempts", response=error.response) from error
                 raise
             log.warning("token for %s: attempt %d failed with %s; retrying", repo_id, attempt + 1, failure(error))
             time.sleep(delay)
@@ -87,13 +95,28 @@ def cmd_run(args):
             raise SystemExit(f"{tool} is missing: install poppler (brew install poppler, or apt-get install poppler-utils)")
     only = frozenset(key.strip() for key in args.partitions.split(",") if key.strip()) if args.partitions else None
     status, more, changed, counts = 0, [], [], {"commits": 0, "fetched": 0}
+    unavailable_repos = {}
     todo = names(args)
     end = time.monotonic() + args.total_budget_minutes * 60 if args.total_budget_minutes else None
     fetcher = Fetcher()
     try:
         for index, name in enumerate(todo):
             collection = COLLECTIONS[name]
-            store = open_store(args, collection, write=True)
+            repo = collection.repo_id
+            store = None
+            if repo not in unavailable_repos:
+                try:
+                    store = open_store(args, collection, write=True)
+                except TokenExchangeUnavailable as error:
+                    unavailable_repos[repo] = str(error)
+            if store is None:
+                reason = unavailable_repos[repo]
+                run = {"collection": name, "finished": False, "stopped": reason}
+                run["source_health"] = source_health(None, run)
+                print(json.dumps(run, indent=1), flush=True)
+                print(f"warning: {name} skipped: {reason}", file=sys.stderr)
+                status = 1
+                continue
             started = time.monotonic()
             deadline = started + args.budget_minutes * 60
             if end is not None:

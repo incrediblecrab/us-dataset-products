@@ -109,7 +109,8 @@ def now_iso():
 
 
 def parse_time(text):
-    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    stamp = datetime.fromisoformat(text)
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
 
 
 def dumps(value):
@@ -740,8 +741,8 @@ def parse_audio_page(data, url):
     return {"page_url": url, "mp3_url": mp3, "date": date}
 
 
-def audio_for_term(fetcher, term, wanted, deadline):
-    """Audio links for the dockets in wanted: the term's argument audio listing names each argued case's page, and that page names its MP3, which is linked, not downloaded."""
+def audio_for_term(fetcher, term, wanted, deadline, *, fetched_pages=None):
+    """Audio links for the wanted dockets, not MP3 downloads. The manifest counts case pages tried; fetched_pages counts successes even before a later refusal."""
     if not wanted:
         return {}, {"listing_status": None, "pages": 0}
     listing_url = f"{BASE}/oral_arguments/argument_audio/{term}"
@@ -765,6 +766,8 @@ def audio_for_term(fetcher, term, wanted, deadline):
         if page not in seen:
             r = fetcher.get(page)
             seen[page] = [parse_audio_page(r.content, page)] if r.status_code == 200 else None
+            if seen[page] and fetched_pages is not None:
+                fetched_pages["audio"] += 1
         if seen[page]:
             out[docket] = seen[page]
     return out, stats | {"pages": len(seen)}
@@ -973,6 +976,7 @@ def cmd_run(args):
     fetcher = Fetcher()
     run = {"started_at": now_iso(), "current_term": f"OT{current}", "terms": []}
     status = 0
+    fetched_pages = Counter()
     try:
         terms = parse_terms(args.terms, all_terms)
         # Publish the last complete run with its last due term, never with an earlier checkpoint.
@@ -1032,7 +1036,7 @@ def cmd_run(args):
             audio_stats = {}
             if not run.get("stopped"):
                 try:
-                    found_audio, audio_stats = audio_for_term(fetcher, term, [docket for docket in dockets if docket not in audio], deadline)
+                    found_audio, audio_stats = audio_for_term(fetcher, term, [docket for docket in dockets if docket not in audio], deadline, fetched_pages=fetched_pages)
                     audio.update(found_audio)
                 except (Blocked, QuotaExhausted, Unavailable) as error:
                     run["stopped"] = f"{type(error).__name__}: {error}"
@@ -1043,6 +1047,7 @@ def cmd_run(args):
             record = {"term": key, "rows": stats["rows"], "reason": reason, "fetched": dict(fetched), "failures": len(failures), "code": code}
             complete = complete and manifest["terms"][key]["complete"] and not failures and not run.get("stopped")
             commit = publish_run(store, manifest, record, complete=complete and term == pending[-1][0] and not out_of_time(deadline), message=f"cases: {key} ({reason})")
+            fetched_pages.update(fetched)
             run["terms"].append({"term": key, "reason": reason, "rows": stats["rows"], "fetched": dict(fetched), "failures": len(failures), "complete": manifest["terms"][key]["complete"], "commit": commit})
             if run.get("stopped"):
                 break
@@ -1054,7 +1059,8 @@ def cmd_run(args):
     run["requests"] = dict(fetcher.requests)
     print(json.dumps(run, indent=1, ensure_ascii=False))
     # For the workflow: only a run the budget stopped has work left that the next run can do now; a docket that keeps failing waits for the schedule.
-    step_outputs(more=run.get("stopped") == "budget", fetched=sum(run["requests"].values()))
+    committed_terms = sum(1 for term in run["terms"] if term["commit"])
+    step_outputs(more=run.get("stopped") == "budget", fetched=fetched_pages.total() + committed_terms)
     return status
 
 

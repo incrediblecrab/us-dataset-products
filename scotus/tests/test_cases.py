@@ -555,7 +555,7 @@ def test_budget_stop_keeps_what_it_has_and_the_next_run_finishes(world, capsys, 
     monkeypatch.setenv("GITHUB_OUTPUT", str(world.root.parent / "budget_output"))
     status, report = world.run(capsys)
     assert status == 0 and report["stopped"] == "budget" and [t["term"] for t in report["terms"]] == ["OT2025"]
-    assert (world.root.parent / "budget_output").read_text() == "more=true\nfetched=1\n"
+    assert (world.root.parent / "budget_output").read_text() == "more=true\nfetched=2\n"
     rows = world.rows(2025)
     assert rows["141, Orig."]["docket_found"] is True and rows["25-1"]["docket_fetched_at"] is None and rows["25-1"]["docket_found"] is None
     assert world.manifest()["terms"]["OT2025"]["complete"] is False
@@ -568,7 +568,7 @@ def test_budget_stop_keeps_what_it_has_and_the_next_run_finishes(world, capsys, 
     monkeypatch.setattr(cases, "out_of_time", lambda deadline: False)
     status, report = world.run(capsys)
     assert status == 0 and [t["term"] for t in report["terms"]] == ["OT2025", "OT2010"]
-    assert outputs.read_text() == f"more=false\nfetched={sum(report['requests'].values())}\n"
+    assert outputs.read_text() == "more=false\nfetched=5\n"  # Three docket checks and two term commits.
     assert world.site.asked(NEW + "22O141.html") == 1 and world.site.asked(NEW + "25-1.html") == 1
     assert world.manifest()["terms"]["OT2025"]["complete"] is True and world.rows(2025)["25-1"]["docket_found"] is True
 
