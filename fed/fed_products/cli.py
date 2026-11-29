@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import os
+import sys
 import time
 
 import httpx
@@ -12,7 +13,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from .beige_book import REPO_ID, BeigeBookSource
 from .http import Fetcher, QuotaExhausted, Unavailable
 from .pipeline import CLEAN_STOPS, PROBE_KEY, PROBE_STATE_VERSION, Context, decide, probe_state, sync, utcnow, writer_identity
-from .store import CARD, SQUASH_AFTER_COMMITS, hub_read
+from .store import CARD, SQUASH_AFTER_COMMITS, failure, hub_read
 
 # What the Hub answers a Trusted Publishing exchange for a repo that has no publisher registered (measured September 23, 2026 in the CRS pipeline's workflow run 35935093031).
 NO_PUBLISHER = "No trusted publisher configured"
@@ -45,7 +46,7 @@ def transient(error):
     if isinstance(error, (Unavailable, QuotaExhausted, httpx.TransportError)):
         return True
     status = getattr(getattr(error, "response", None), "status_code", None)
-    return isinstance(error, HfHubHTTPError) and status is not None and (status >= 500 or status == 429)
+    return isinstance(error, HfHubHTTPError) and status is not None and (status >= 500 or status in (408, 429))
 
 
 def cmd_run(args):
@@ -146,12 +147,20 @@ def cmd_squash(args):
     from huggingface_hub import HfApi
 
     api = HfApi()
-    commits = len(hub_read(api.list_repo_commits, args.repo, repo_type="dataset"))
-    if commits <= args.min_commits:
-        print(f"{commits} commits; not squashed (threshold {args.min_commits})")
+    commits = None
+    try:
+        commits = len(hub_read(api.list_repo_commits, args.repo, repo_type="dataset"))
+        if commits <= args.min_commits:
+            print(f"{commits} commits; not squashed (threshold {args.min_commits})")
+            return 0
+        # Retried like a read: a squash whose answer was lost and is made again leaves the same one commit.
+        hub_read(api.super_squash_history, args.repo, repo_type="dataset", commit_message=f"Squash history of {commits} commits ({utcnow()})")
+    except (HfHubHTTPError, httpx.TransportError) as error:
+        # Past twice the threshold a deferral is no longer harmless, whatever the failure: fail so the growth is seen.
+        if (isinstance(error, HfHubHTTPError) and failure(error) not in (429, 500, 502, 503, 504)) or (commits is not None and commits > 2 * args.min_commits):
+            raise
+        print(f"::warning::could not confirm history maintenance for {args.repo}: {type(error).__name__}: {error}", file=sys.stderr)
         return 0
-    # Retried like a read: a squash whose answer was lost and is made again leaves the same one commit.
-    hub_read(api.super_squash_history, args.repo, repo_type="dataset", commit_message=f"Squash history of {commits} commits ({utcnow()})")
     print(f"squashed {commits} commits in {args.repo}")
     return 0
 

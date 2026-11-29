@@ -11,4 +11,9 @@
 - [`fed-pipeline.yml`](../.github/workflows/fed-pipeline.yml): `probe` reads the Board's landing page and the card's metadata. When needed, `run` syncs; `verify --live` and `squash` follow a commit. `continue` starts the next run when one ran out of budget mid-fetch. `inactivity` fails after 50 days without a commit, before GitHub disables every schedule here at 60. It makes no keepalive commit: GitHub [called](https://github.com/ddev/github-action-add-on-test/issues/46) that a Terms violation.
 - [`fed-test.yml`](../.github/workflows/fed-test.yml): runs the test suite on pushes to `main` and pull requests that change `fed/` or this workflow, with read-only contents and no OIDC token, so it cannot publish.
 
+**What a warning means:**
+
+- `probe skipped`: a Hub HTTP 408 after retries writes `needed=false`, like a rate limit, server error or transport failure. The next probe checks again. A 401 or a missing repository (404) still fails the probe.
+- After `verify --live` succeeds, `squash` counts commits and shortens history only above `--min-commits` (default 1000). If Hub HTTP 429, 500, 502, 503 or 504 persists after retries, it writes a `::warning::` to stderr and defers when the count is unknown or at most twice the threshold. Above twice the threshold, those statuses fail the squash step after retries. A transport error on either call still warns and defers after retries. Other errors, including 408, 501 and 505, still fail. Neither history call changes dataset files.
+
 GitHub reports a failed scheduled run to whoever last changed its cron, by email if their settings allow. A dispatch with `args` runs only a bounded test. The root's `.github/` has no README, which GitHub would show instead of the repository's.
