@@ -1,0 +1,4 @@
+
+# Agent instruction files stay on the maintainer's machine; they are never published.
+CLAUDE.md
+AGENTS.md
