@@ -8,7 +8,7 @@
 
 **Files:**
 
-- [`fed-pipeline.yml`](../.github/workflows/fed-pipeline.yml): `probe` reads the Board's landing page and the card's metadata. When needed, `run` syncs; `verify --live` and `squash` follow a commit. `continue` starts the next run when one ran out of budget mid-fetch. `inactivity` fails after 50 days without a commit, before GitHub disables every schedule here at 60. It makes no keepalive commit: GitHub [called](https://github.com/ddev/github-action-add-on-test/issues/46) that a Terms violation.
+- [`fed-pipeline.yml`](../.github/workflows/fed-pipeline.yml): `probe` reads the Board's landing page and the card's metadata. When needed, `run` syncs; `verify --live` and `squash` follow a commit. `continue` starts the next run when one ran out of budget mid-fetch. It passes the run a `chain` count and starts none after 10 in a row, logging a warning; the next scheduled run starts a new chain. `inactivity` fails after 50 days without a commit, before GitHub disables every schedule here at 60. It makes no keepalive commit: GitHub [called](https://github.com/ddev/github-action-add-on-test/issues/46) that a Terms violation.
 - [`fed-test.yml`](../.github/workflows/fed-test.yml): runs the test suite on pushes to `main` and pull requests that change `fed/` or this workflow, with read-only contents and no OIDC token, so it cannot publish.
 
 **What a warning means:**

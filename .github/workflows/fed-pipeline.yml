@@ -15,6 +15,9 @@ on:
       args:
         description: "Extra run arguments for a bounded test, e.g. --local /tmp/smoke --partitions 2026 --max-units 1 (runs without a probe; skips verify and squash)"
         default: ""
+      chain:
+        description: "Set by the continue job: how many runs this chain has already started in a row (empty: 0)"
+        default: ""
       trigger:
         description: "Set to fallback by the fallback scheduler (scheduler/); leave empty for a manual run"
         default: ""
@@ -79,6 +82,7 @@ jobs:
           done
 
   # GitHub starts scheduled runs late, or drops them, when it is busy. A sync that ran out of budget while still fetching therefore starts the next run instead of waiting; that run probes first, and continues the chain only if it too runs out of budget while fetching. A job of its own, so the job that parses downloaded pages never holds `actions: write`.
+  # A chain stops after 10 continuations: the longest seen from October 19 to December 1, 2026 was 5, all scotus. The run that stops it logs a warning, and the next scheduled run starts a new chain, so a stuck `more` output cannot start runs without end.
   continue:
     needs: sync
     if: ${{ !inputs.args && needs.sync.outputs.more == 'true' }}
@@ -93,7 +97,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh workflow run fed-pipeline.yml --ref "$GITHUB_REF_NAME"
+          CHAIN: ${{ inputs.chain || '0' }}
+        run: |
+          case "$CHAIN" in ''|*[!0-9]*) echo "::error::chain must be a whole number, not '$CHAIN'"; exit 1;; esac
+          if [ "$((10#$CHAIN))" -ge 10 ]; then
+            echo "::warning::Not starting another run: this chain has already started $((10#$CHAIN)) in a row, its limit. The next scheduled run starts a new chain."
+            exit 0
+          fi
+          gh workflow run fed-pipeline.yml --ref "$GITHUB_REF_NAME" -f chain="$((10#$CHAIN + 1))"
 
   # GitHub disables schedules in a public repository after 60 days without repository activity. This job makes no commit to prevent that: GitHub called keepalive commits a violation of its Terms for circumventing that policy (https://github.com/ddev/github-action-add-on-test/issues/46). Instead it fails once the last commit is 50 days old, so GitHub notifies the user who last changed the cron, who can push one. It runs on every scheduled run, because GitHub starts scheduled runs late or drops them. The log names the schedule that started the run.
   inactivity:
