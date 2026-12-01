@@ -21,6 +21,9 @@ on:
       cases_budget_minutes:
         description: "Minutes the cases job may take (empty: 60; 0 skips it)"
         default: ""
+      chain:
+        description: "Set by the continue job: how many runs this chain has already started in a row (empty: 0)"
+        default: ""
       trigger:
         description: "Set to fallback by the fallback scheduler (scheduler/); leave empty for a manual run"
         default: ""
@@ -139,6 +142,7 @@ jobs:
           done
 
   # GitHub starts scheduled runs late, or drops them, when it is busy. A sync that ran out of budget while files remained, or a cases build that ran out of budget, therefore starts the next run instead of waiting, as a backfill of the scanned United States Reports or of the docket pages needs several runs. Only a job that fetched something or committed a cases term continues the chain, and neither job may have failed: progress before a failure is not a reason to repeat it. The next run syncs every collection: GitHub keeps one waiting run and cancels an older waiting one, so the run started here can replace a waiting scheduled run and must do its work. A job of its own, so the job that parses downloaded pages never holds `actions: write`.
+  # A chain stops after 10 continuations: the longest seen from October 19 to December 1, 2026 was 5, all scotus. The run that stops it logs a warning, and the next scheduled run starts a new chain, so a stuck `more` output cannot start runs without end.
   continue:
     needs: [cases, sync]
     if: >-
@@ -157,7 +161,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh workflow run scotus-pipeline.yml --ref "$GITHUB_REF_NAME"
+          CHAIN: ${{ inputs.chain || '0' }}
+        run: |
+          case "$CHAIN" in ''|*[!0-9]*) echo "::error::chain must be a whole number, not '$CHAIN'"; exit 1;; esac
+          if [ "$((10#$CHAIN))" -ge 10 ]; then
+            echo "::warning::Not starting another run: this chain has already started $((10#$CHAIN)) in a row, its limit. The next scheduled run starts a new chain."
+            exit 0
+          fi
+          gh workflow run scotus-pipeline.yml --ref "$GITHUB_REF_NAME" -f chain="$((10#$CHAIN + 1))"
 
   # GitHub disables schedules in a public repository after 60 days without repository activity. This job makes no commit to prevent that: GitHub called keepalive commits a violation of its Terms for circumventing that policy (https://github.com/ddev/github-action-add-on-test/issues/46). Instead it fails once the last commit is 50 days old, so GitHub notifies the user who last changed the cron, who can push one. It runs on every scheduled run, because GitHub starts scheduled runs late or drops them. The log names the schedule that started the run.
   inactivity:
