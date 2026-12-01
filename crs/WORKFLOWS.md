@@ -8,7 +8,7 @@
 
 **Files:**
 
-- [`crs-pipeline.yml`](../.github/workflows/crs-pipeline.yml), products: `probe` makes one API request. When needed, `run` syncs; `verify --live` follows a commit. `continue` starts the next run when one ran out of budget mid-fetch. `inactivity` fails after 50 days without a commit, before GitHub disables every schedule here at 60. It makes no keepalive commit: GitHub [called](https://github.com/ddev/github-action-add-on-test/issues/46) that a Terms violation.
+- [`crs-pipeline.yml`](../.github/workflows/crs-pipeline.yml), products: `probe` makes one API request. When needed, `run` syncs; `verify --live` follows a commit. `continue` starts the next run when one ran out of budget mid-fetch. It passes the run a `chain` count and starts none after 10 in a row, logging a warning; the next scheduled run starts a new chain. `inactivity` fails after 50 days without a commit, before GitHub disables every schedule here at 60. It makes no keepalive commit: GitHub [called](https://github.com/ddev/github-action-add-on-test/issues/46) that a Terms violation.
 - [`crs-summaries.yml`](../.github/workflows/crs-summaries.yml), bill summaries: `run`, then `verify` and `squash` after a commit; `continue` as above.
 - [`crs-constitution.yml`](../.github/workflows/crs-constitution.yml), Constitution Annotated: `run`, then `verify --live` after a commit.
 - [`crs-test.yml`](../.github/workflows/crs-test.yml): runs the test suite on pushes to `main` and pull requests that change `crs/` or this workflow, with read-only contents and no OIDC token, so it cannot publish.

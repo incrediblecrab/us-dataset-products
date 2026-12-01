@@ -16,6 +16,9 @@ on:
       args:
         description: "Extra run arguments for a bounded test, e.g. --local /tmp/smoke --partitions 119-sconres (skips verify and squash)"
         default: ""
+      chain:
+        description: "Set by the continue job: how many runs this chain has already started in a row (empty: 0)"
+        default: ""
       trigger:
         description: "Set to fallback by the fallback scheduler (scheduler/); leave empty for a manual run"
         default: ""
@@ -74,6 +77,7 @@ jobs:
           done
 
   # A run that ran out of budget while still reading (after an outage, or when many slices must be read again) starts the next one instead of waiting for the schedule. A job of its own, so the job that writes the dataset never holds `actions: write`.
+  # A chain stops after 10 continuations: the longest seen from October 19 to December 1, 2026 was 5, all scotus. The run that stops it logs a warning, and the next scheduled run starts a new chain, so a stuck `more` output cannot start runs without end.
   continue:
     needs: sync
     if: ${{ !inputs.args && needs.sync.outputs.more == 'true' }}
@@ -88,4 +92,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh workflow run crs-summaries.yml --ref "$GITHUB_REF_NAME"
+          CHAIN: ${{ inputs.chain || '0' }}
+        run: |
+          case "$CHAIN" in ''|*[!0-9]*) echo "::error::chain must be a whole number, not '$CHAIN'"; exit 1;; esac
+          if [ "$((10#$CHAIN))" -ge 10 ]; then
+            echo "::warning::Not starting another run: this chain has already started $((10#$CHAIN)) in a row, its limit. The next scheduled run starts a new chain."
+            exit 0
+          fi
+          gh workflow run crs-summaries.yml --ref "$GITHUB_REF_NAME" -f chain="$((10#$CHAIN + 1))"
