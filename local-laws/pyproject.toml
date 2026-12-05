@@ -24,6 +24,10 @@ test = ["pytest==9.1.1", "PyYAML==6.0.3"]
 [tool.setuptools]
 packages = ["local_laws"]
 
+# The pinned BIA notices' XML, read when the Federal Register does not serve them; see local_laws/tribes.py.
+[tool.setuptools.package-data]
+local_laws = ["notices/*.xml"]
+
 [tool.setuptools.dynamic]
 version = {attr = "local_laws.__version__"}
 

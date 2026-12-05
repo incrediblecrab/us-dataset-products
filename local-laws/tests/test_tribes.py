@@ -1,13 +1,19 @@
 """The Bureau of Indian Affairs' notices: each read into its stated count and its two lists, the latest checked against the one it says it updates, and the counts the card shows."""
 
+import logging
 import re
+import tomllib
+from pathlib import Path
 from xml.etree import ElementTree
 
+import httpx
 import pytest
 
-from conftest import TRIBES_NOTICE, TRIBES_PREVIOUS, FakeFetcher, sha256
+from conftest import BUILT_AT, CODE, TRIBES_NOTICE, TRIBES_PREVIOUS, FakeFetcher, fake_locus_download, nfip_snapshot, ny_snapshot, sha256
 from local_laws import tribes
+from local_laws.build import build
 from local_laws.census import SourceChanged
+from local_laws.http import Blocked, Unavailable
 
 NOTICE, PREVIOUS = tribes.read(TRIBES_NOTICE), tribes.read(TRIBES_PREVIOUS)
 
@@ -139,6 +145,116 @@ def test_the_build_reads_both_pinned_notices_and_stops_unless_the_notice_updates
         tribes.load(FakeFetcher({tribes.NOTICE["url"]: other}))
     with pytest.raises(SourceChanged, match="not the pinned"):
         tribes.load(FakeFetcher({tribes.NOTICE["url"]: TRIBES_NOTICE + b" "}))
+
+
+UNBLOCK = b"<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n\t<title>Request   Access</title>\x00\x1b[31m\n</head>\n<body>\xe2\x80\x9cautomated\xe2\x80\x9d ::error::access</body>\n</html>\n"
+# Well-formed XML whose root is not NOTICE, as an XHTML page is.
+XHTML = b'<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Request Access</p></body></html>'
+
+
+def not_found():
+    request = httpx.Request("GET", tribes.NOTICE["url"])
+    return httpx.HTTPStatusError("Client error '404 Not Found' for url\nFor more information check: https://developer.mozilla.org/", request=request, response=httpx.Response(404, request=request))
+
+
+@pytest.mark.parametrize("answer, reason", [
+    (UNBLOCK, f"NotServed: {tribes.NOTICE['url']} answered with {len(UNBLOCK):,} bytes with SHA-256 {sha256(UNBLOCK)}, beginning '<!DOCTYPE html> <html lang=\"en\"> <head> <title>Request Access</title> [31m </head> <body> automated ::error::access</bod', which is not a notice's XML"),
+    (XHTML, f"NotServed: {tribes.NOTICE['url']} answered with {len(XHTML):,} bytes with SHA-256 {sha256(XHTML)}, beginning '<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Request Access</p></body></html>', which is not a notice's XML"),
+    (b"", f"NotServed: {tribes.NOTICE['url']} answered with 0 bytes with SHA-256 {sha256(b'')}, beginning '', which is not a notice's XML"),
+    (TRIBES_NOTICE[:2000], None),
+    (b'<?xml version="1.0" encoding="nonesuch"?><NOTICE/>', None),
+    (b'<?xml version="1.0" encoding="shift_jis"?><NOTICE/>', None),
+    (Blocked("bot challenge at www.federalregister.gov/documents"), "Blocked: bot challenge at www.federalregister.gov/documents"),
+    (Unavailable("HTTP 503 from www.federalregister.gov/documents"), "Unavailable: HTTP 503 from www.federalregister.gov/documents"),
+    (not_found(), "HTTPStatusError: Client error '404 Not Found' for url For more information check: https://developer.mozilla.org/"),
+])
+def test_a_notice_the_federal_register_does_not_serve_is_read_from_the_package_s_copy_with_a_warning(pins, caplog, answer, reason):
+    with caplog.at_level(logging.WARNING, logger="local_laws"):
+        data = tribes.download(FakeFetcher({tribes.NOTICE["url"]: answer}), tribes.NOTICE)
+    assert data == TRIBES_NOTICE, "the copy is the notice, byte for byte"
+    [record] = caplog.records
+    said = record.getMessage()
+    assert record.levelno == logging.WARNING and "\n" not in said
+    assert said.startswith(f"The Federal Register did not serve {tribes.NOTICE['url']}: {reason or 'NotServed: '}")
+    if reason:
+        assert said == f"The Federal Register did not serve {tribes.NOTICE['url']}: {reason}. Reading the notice from {tribes.VENDORED / '2026-01899.xml'}, the same XML at the pinned SHA-256 {sha256(TRIBES_NOTICE)}."
+
+
+def test_a_served_notice_is_read_from_the_federal_register_without_a_warning(pins, caplog, monkeypatch):
+    monkeypatch.setattr(tribes, "VENDORED", Path("/nonexistent"))
+    with caplog.at_level(logging.WARNING, logger="local_laws"):
+        assert tribes.download(FakeFetcher(), tribes.NOTICE) == TRIBES_NOTICE
+    assert caplog.records == []
+
+
+def test_what_the_log_shows_of_a_body_that_is_not_the_notice_is_short_and_printable():
+    body = b"\xff\xfe" + "Acc\u00e8s refus\u00e9\r\n".encode() * 400
+    start = ("Acc s refus " * 10)[:120]
+    assert tribes.PREFIX == 120 and tribes.seen(body) == f"6,402 bytes with SHA-256 {sha256(body)}, beginning {start!r}"
+
+
+@pytest.mark.parametrize("other", [
+    edited(TRIBES_NOTICE, "(89 FR 99899)", "(88 FR 944)"),
+    TRIBES_NOTICE + b" ",
+    b"<NOTICE/>",
+    TRIBES_PREVIOUS,
+])
+def test_a_different_notice_stops_the_build_and_is_never_replaced_by_the_package_s_copy(pins, caplog, other):
+    with caplog.at_level(logging.WARNING, logger="local_laws"):
+        with pytest.raises(SourceChanged, match=re.escape(f"{tribes.NOTICE['url']} has SHA-256 {sha256(other)}, not the pinned {sha256(TRIBES_NOTICE)}: review the new file, then update the pin")):
+            tribes.download(FakeFetcher({tribes.NOTICE["url"]: other}), tribes.NOTICE)
+        with pytest.raises(SourceChanged, match="not the pinned"):
+            tribes.load(FakeFetcher({tribes.NOTICE["url"]: other}))
+    assert caplog.records == [], "no fallback, so no warning of one"
+
+
+def test_a_copy_in_the_package_that_is_not_the_pinned_notice_stops_the_build(pins, caplog):
+    path = tribes.VENDORED / "2026-01899.xml"
+    path.write_bytes(TRIBES_NOTICE + b"\n")
+    with caplog.at_level(logging.WARNING, logger="local_laws"):
+        with pytest.raises(SourceChanged, match=re.escape(f"{path} has SHA-256 {sha256(TRIBES_NOTICE + b'\n')}, not the pinned {sha256(TRIBES_NOTICE)}")):
+            tribes.download(FakeFetcher({tribes.NOTICE["url"]: UNBLOCK}), tribes.NOTICE)
+        assert tribes.download(FakeFetcher(), tribes.NOTICE) == TRIBES_NOTICE, "a served notice does not need the copy"
+        path.unlink()
+        with pytest.raises(SourceChanged, match=re.escape(f"the Federal Register did not serve {tribes.NOTICE['url']} (Blocked: refused) and the package holds no copy of it at {path}")):
+            tribes.download(FakeFetcher({tribes.NOTICE["url"]: Blocked("refused")}), tribes.NOTICE)
+    assert caplog.records == [], "a copy that fails its pin is not read from, so nothing is warned"
+
+
+@pytest.mark.parametrize("answers", [
+    {"NOTICE": UNBLOCK, "PREVIOUS": UNBLOCK},
+    {"NOTICE": Blocked("bot challenge at www.federalregister.gov/documents")},
+    {"PREVIOUS": Unavailable("HTTP 503 from www.federalregister.gov/documents")},
+])
+def test_a_build_from_the_package_s_copies_is_the_build_from_the_federal_register_byte_for_byte(pins, tmp_path, caplog, answers):
+    def built(name, responses):
+        manifest, files = build(FakeFetcher(responses), tmp_path / name, locus_download=fake_locus_download, ny_snapshot=ny_snapshot(), nfip_snapshot=nfip_snapshot(), built_at=BUILT_AT, code=CODE)
+        return manifest, {repo_path: Path(local).read_bytes() for repo_path, local in files.items()}
+
+    served = built("served", None)
+    with caplog.at_level(logging.WARNING, logger="local_laws"):
+        copied = built("copied", {getattr(tribes, name)["url"]: answer for name, answer in answers.items()})
+    assert copied == served
+    assert [record.getMessage().split(": ")[0] for record in caplog.records] == [f"The Federal Register did not serve {getattr(tribes, name)['url']}" for name in answers]
+
+
+def test_the_copies_kept_in_the_package_are_the_pinned_notices_and_are_installed_with_it():
+    assert tribes.VENDORED == Path(tribes.__file__).parent / "notices"
+    assert sorted(path.name for path in tribes.VENDORED.glob("*.xml")) == sorted(f"{notice['document_number']}.xml" for notice in (tribes.NOTICE, tribes.PREVIOUS))
+    for notice in (tribes.NOTICE, tribes.PREVIOUS):
+        data = (tribes.VENDORED / f"{notice['document_number']}.xml").read_bytes()
+        assert sha256(data) == notice["sha256"], f"{notice['document_number']}.xml is not the pinned notice"
+        assert tribes.is_notice(data)
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    assert project["tool"]["setuptools"]["packages"] == ["local_laws"] and project["tool"]["setuptools"]["package-data"] == {"local_laws": ["notices/*.xml"]}
+
+
+def test_the_pinned_notices_load_from_the_package_s_copies_when_the_federal_register_serves_neither(caplog):
+    refused = {notice["url"]: Blocked("bot challenge at www.federalregister.gov/documents") for notice in (tribes.NOTICE, tribes.PREVIOUS)}
+    with caplog.at_level(logging.WARNING, logger="local_laws"):
+        notice, previous, rows = tribes.load(FakeFetcher(refused))
+    assert notice["updates"] == tribes.PREVIOUS["citation"] and len(rows) == len(notice["entries"]) > len(previous["entries"]) > 500
+    assert len(caplog.records) == 2
 
 
 def test_what_the_card_quotes_from_the_notice_is_in_the_notice():

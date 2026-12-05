@@ -349,7 +349,7 @@ def test_a_changed_notice_stops_verify_and_other_pins_are_named(published, monke
     store, _ = published
     for url, data in ((tribes.NOTICE["url"], TRIBES_NOTICE), (tribes.PREVIOUS["url"], TRIBES_PREVIOUS)):
         with pytest.raises(SourceChanged, match="not the pinned"):
-            verify(store, fetcher=FakeFetcher({url: data + b"x"}))
+            verify(store, fetcher=FakeFetcher({url: data + b" "}))
     monkeypatch.setitem(tribes.NOTICE, "sha256", "d" * 64)
     monkeypatch.setitem(tribes.PREVIOUS, "sha256", "c" * 64)
     assert check(store, fetcher=False) == [f"the manifest's {TRIBES} sha256 is '{sha256(TRIBES_NOTICE)}'; this code pins {'d' * 64}", f"the manifest's {TRIBES} previous_sha256 is '{sha256(TRIBES_PREVIOUS)}'; this code pins {'c' * 64}"]

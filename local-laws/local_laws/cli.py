@@ -336,12 +336,14 @@ def cmd_check_freshness(args):
     if unreadable:
         report["unreadable"] = unreadable
     if head is not None and head.get("via"):
-        report["verified_by"] = {"path": head["via"], "retrieved_at": head["retrieved_at"]}
+        report["verified_by" if report["status"] == "current" else "compared_with"] = {"path": head["via"], "retrieved_at": head["retrieved_at"]}
     print(json.dumps(report, indent=1))
     for problem in report["problems"]:
         warn(problem, level="error")
     if report["status"] == "unverified":
         warn(f"FEMA freshness is unverified; the oldest published source reading is {report['age_hours']:.1f} hours old, below the {report['max_unverified_hours']}-hour alert limit.")
+    if report["status"] == "pending":
+        warn(f"FEMA refresh pending: {head['via']}, FEMA's files as read on {head['retrieved_at']}, differs from the published files and the next run builds from it; the oldest published source reading is {report['age_hours']:.1f} hours old, below the {report['max_unverified_hours']}-hour alert limit.")
     return 1 if report["problems"] else 0
 
 def cmd_verify(args):
@@ -449,7 +451,7 @@ def main(argv=None):
 
     add("probe", cmd_probe, "cheaply decide whether New York, FEMA or the dataset card changed")
     add("check-pins", cmd_check_pins, "report newer releases of manually pinned sources (exit 3 for review, 1 if the check cannot finish)")
-    add("check-freshness", cmd_check_freshness, "check published FEMA files against the live source; fail if changed or unreadable beyond the stored-reading age limit")
+    add("check-freshness", cmd_check_freshness, "check published FEMA files against the live source; fail if changed, or if unreadable or awaiting a newer harvest beyond the stored-reading age limit")
     run = add("run", cmd_run, "download the sources, check them, build the tables and commit them with the manifest and card")
     run.add_argument("--workdir", help="keep scratch files here (default: a temporary directory, deleted afterwards); LOCUS's download needs about 1.3 GB")
     run.add_argument("--ny-snapshot", help="build New York's table from a snapshot harvest-ny wrote, instead of reading the API again (about 1,500 requests)")

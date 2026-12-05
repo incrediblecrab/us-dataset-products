@@ -40,6 +40,12 @@ def test_source_reading_dates_and_fema_freshness_limit_are_prominent(published):
     assert "September 26, 2026" in section and "does not prove FEMA is current" in section
 
 
+def test_the_card_says_where_a_notice_the_federal_register_does_not_serve_is_read_from(published):
+    card = render(published[1])
+    assert "`python -m local_laws run` downloads the Census files, LOCUS, New York's older index and the Bureau's two notices at their pinned versions" in card
+    assert " the notices are fixed releases. When the Federal Register does not serve a notice, the run reads the copy of it kept with the pipeline's code, checked against the same pinned SHA-256. When `python -m local_laws check-pins`" in card
+
+
 def test_front_matter_declares_each_config_and_the_license(published):
     meta = front_matter(render(published[1]))
     assert meta["license"] == "mit" and meta["size_categories"] == ["n<1K"]

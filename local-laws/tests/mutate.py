@@ -19,6 +19,13 @@ MUTATIONS = [
     ("nfip.py", "freshness: exact age limit is allowed", "elif age >= MAX_UNVERIFIED_HOURS:", "elif age > MAX_UNVERIFIED_HOURS:"),
     ("nfip.py", "freshness: newer reading hides stale peer", "age = max(ages) if len(ages) == len(readings) else None", "age = min(ages) if len(ages) == len(readings) else None"),
     ("nfip.py", "freshness: source drift ignored", 'status = "changed" if changed else "current"', 'changed = False\n        status = "current"'),
+    ("nfip.py", "freshness: pending harvest fails at once", "if awaited and age < MAX_UNVERIFIED_HOURS:", "if False:"),
+    ("nfip.py", "freshness: pending harvest never expires", "if awaited and age < MAX_UNVERIFIED_HOURS:", "if awaited:"),
+    ("nfip.py", "freshness: pending allowed at the exact limit", "if awaited and age < MAX_UNVERIFIED_HOURS:", "if awaited and age <= MAX_UNVERIFIED_HOURS:"),
+    ("nfip.py", "freshness: live drift read as pending", 'changed and head.get("via") == HARVEST and ', "changed and "),
+    ("nfip.py", "freshness: older harvest read as pending", ' and head["retrieved_at"] > readings["retrieved_at"]', ""),
+    ("cli.py", "freshness: pending refresh not announced", '    if report["status"] == "pending":\n', "    if False:\n"),
+    ("cli.py", "freshness: differing harvest said to verify", 'report["verified_by" if report["status"] == "current" else "compared_with"]', 'report["verified_by"]'),
     ("census.py", "compare: never reports", "if counts.get((state, kind), 0) != expected]", "if False]"),
     ("census.py", "parse_units: duplicates allowed", "    if duplicates:\n        raise SourceChanged(f\"duplicate census ids", "    if False:\n        raise SourceChanged(f\"duplicate census ids"),
     ("census.py", "check_sha256: no pin", "    if actual != expected:\n", "    if False:\n"),
@@ -147,7 +154,18 @@ MUTATIONS = [
     ("tribes.py", "tribes: blank entries allowed", "    if blank:\n", "    if False:\n"),
     ("tribes.py", "tribes: whitespace kept", "return \" \".join(\"\".join(element.itertext()).split())", "return \"\".join(element.itertext()).strip()"),
     ("tribes.py", "tribes: updated notice unchecked", "    if notice[\"updates\"] != PREVIOUS[\"citation\"]:\n", "    if False:\n"),
-    ("tribes.py", "tribes: notice SHA-256 unchecked", "    check_sha256(data, notice[\"sha256\"], notice[\"url\"])\n", ""),
+    ("tribes.py", "tribes: notice SHA-256 unchecked", "    check_sha256(data, notice[\"sha256\"], url)\n", ""),
+    ("tribes.py", "notices: changed notice replaced by the copy", " and not is_notice(data):", ":"),
+    ("tribes.py", "notices: a page that is no notice stops the build", " and not is_notice(data):", " and False:"),
+    ("tribes.py", "notices: any XML read as a notice", "return ElementTree.fromstring(data).tag == \"NOTICE\"", "return ElementTree.fromstring(data).tag is not None"),
+    ("tribes.py", "notices: unknown encoding crashes the build", "    except (ElementTree.ParseError, LookupError, ValueError):\n", "    except ElementTree.ParseError:\n"),
+    ("tribes.py", "notices: refused request stops the build", "    except (Blocked, Unavailable, httpx.HTTPError) as error:\n        path = VENDORED", "    except ZeroDivisionError as error:\n        path = VENDORED"),
+    ("tribes.py", "notices: copy not checked against the pin", "        check_sha256(data, notice[\"sha256\"], path)\n", ""),
+    ("tribes.py", "notices: missing copy crashes the build", "        except OSError:\n            raise SourceChanged(f\"the Federal Register did not serve", "        except ZeroDivisionError:\n            raise SourceChanged(f\"the Federal Register did not serve"),
+    ("tribes.py", "notices: fallback not warned", "        log.warning(\"The Federal Register did not serve", "        log.debug(\"The Federal Register did not serve"),
+    ("tribes.py", "notices: log shows the whole body", "[:PREFIX]!r}", "!r}"),
+    ("tribes.py", "notices: log shows unprintable bytes", "char if char.isascii() and char.isprintable() else \" \"", "char"),
+    ("tribes.py", "notices: reason spans lines", "{' '.join(str(error).split())}", "{error}"),
     ("tribes.py", "tribes: rules reversed", "        for rule in RULES:\n", "        for rule in reversed(RULES):\n"),
     ("tribes.py", "tribes: rules merged", "            found = [value for value in pool if rule(entry, value)]\n", "            found = [value for value in pool if any(each(entry, value) for each in RULES)]\n"),
     ("tribes.py", "tribes: former name cut at first parenthesis", "            if depth == 0:\n", "            if entry[position] == \")\":\n"),
@@ -248,6 +266,7 @@ def main():
         copy = Path(scratch).resolve() / REPO.name
         shutil.copytree(REPO / "tests", copy / "tests", ignore=IGNORE)
         shutil.copytree(REPO.parent / ".github", copy.parent / ".github")
+        shutil.copy(REPO / "pyproject.toml", copy / "pyproject.toml")
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(copy))
         for module, label, old, new in MUTATIONS:
             shutil.rmtree(copy / "local_laws", ignore_errors=True)

@@ -206,7 +206,7 @@ def check_tribes(rows, source, problems):
 
 
 def compare_tribes(rows, fetcher, source, problems):
-    """The published rows against the two notices, downloaded again at their pinned SHA-256: every row, field for field, what the build takes from them, and the manifest's counts what they hold."""
+    """The published rows against the two notices, read again at their pinned SHA-256 as tribes.download gives them: every row, field for field, what the build takes from them, and the manifest's counts what they hold."""
     notice, previous, fresh = tribes.load(fetcher)
     expected = {row["list_row"]: row for row in fresh}
     changed = [row["list_row"] for row in rows if {field: row[field] for field in tribes.FIELDS} != expected.get(row["list_row"])]

@@ -1,15 +1,23 @@
 """The Tribal entities the Bureau of Indian Affairs recognizes, from the list it publishes in the Federal Register.
 
-The Census of Governments does not count tribal governments. Under the Federally Recognized Indian Tribe List Act of 1994, the Bureau of Indian Affairs publishes the list of Tribal entities it recognizes in the Federal Register. The build reads the latest notice and the one it says it updates, each at a pinned SHA-256, from the Federal Register's XML, and takes one row per entry of the latest notice's two lists. It then checks the list against the earlier one: every earlier entry must be continued by exactly one row, and the rows no earlier entry continues must be as many as the stated count grew by, which also makes the lists hold as many entries more than their stated count as the earlier lists did.
+The Census of Governments does not count tribal governments. Under the Federally Recognized Indian Tribe List Act of 1994, the Bureau of Indian Affairs publishes the list of Tribal entities it recognizes in the Federal Register. The build reads the latest notice and the one it says it updates, each at a pinned SHA-256, from the Federal Register's XML, or from the copy of that XML kept in notices/ when the Federal Register does not serve it, and takes one row per entry of the latest notice's two lists. It then checks the list against the earlier one: every earlier entry must be continued by exactly one row, and the rows no earlier entry continues must be as many as the stated count grew by, which also makes the lists hold as many entries more than their stated count as the earlier lists did.
 """
 
+import hashlib
 import json
+import logging
 import re
 from collections import Counter
+from pathlib import Path
 from urllib.parse import urlencode
 from xml.etree import ElementTree
 
+import httpx
+
 from .census import SourceChanged, check_sha256
+from .http import Blocked, Unavailable
+
+log = logging.getLogger("local_laws")
 
 # Each notice as the Federal Register publishes it: XML from the full-text address its API gives as the document's full_text_xml_url, which its robots.txt allows. The site limits programmatic access to its API, so the page and the official PDF are only links for readers.
 NOTICE = {
@@ -48,6 +56,10 @@ NOTICE_SAYS = 'The notice says the list "includes the addition of the Lumbee Tri
 PREVIOUSLY = "(previously listed as "
 SEE = re.compile(r"\(\s*See ([^()]*)\)")
 FIELDS = ("list_row", "list", "entry", "name", "previous_entry")
+# Each pinned notice's XML as <document number>.xml, downloaded once and checked against its pin, for the runs federalregister.gov does not serve the notice to; see download(). On December 3 and 5, 2026 it gave GitHub-hosted runners bodies with other SHA-256s at the notice's address, a different one each time, while it still served the pinned bytes elsewhere. The notices are works of the United States Government.
+VENDORED = Path(__file__).parent / "notices"
+# How many characters of a body that is not the notice the log shows.
+PREFIX = 120
 
 
 
@@ -63,14 +75,48 @@ def latest(fetcher, limit=10):
         raise SourceChanged(f"the Federal Register API returned {len(notices)} matching recognized-Tribes notices, not at least two")
     return notices
 
+
+class NotServed(Blocked):
+    """federalregister.gov answered with a body that is not a notice's XML, such as a page asking automated readers to stop: a refusal, not a new notice."""
+
+
+def is_notice(data):
+    """Whether data parses as XML whose root element is NOTICE, as each notice's full-text XML does."""
+    try:
+        return ElementTree.fromstring(data).tag == "NOTICE"
+    except (ElementTree.ParseError, LookupError, ValueError):
+        return False
+
+
+def seen(data):
+    """What a body that is not the notice was, for the log: its length, its SHA-256 and how it begins, kept to printable ASCII with each run of anything else read as one space."""
+    start = "".join(char if char.isascii() and char.isprintable() else " " for char in data[:4 * PREFIX].decode("utf-8", "replace"))
+    return f"{len(data):,} bytes with SHA-256 {hashlib.sha256(data).hexdigest()}, beginning {' '.join(start.split())[:PREFIX]!r}"
+
+
 def download(fetcher, notice):
-    data = fetcher.get(notice["url"])
-    check_sha256(data, notice["sha256"], notice["url"])
+    """The notice's XML at its pinned SHA-256: from the Federal Register or, when it does not serve the notice (a challenge, an error that outlasts the retries, an HTTP error, or a body that is not a notice's XML), from the copy in VENDORED, checked against the same pin, with a warning. A different notice, XML whose root is NOTICE with other bytes, is never replaced by the copy: it stops the build until a person reviews it."""
+    url = notice["url"]
+    try:
+        data = fetcher.get(url)
+        if hashlib.sha256(data).hexdigest() != notice["sha256"] and not is_notice(data):
+            raise NotServed(f"{url} answered with {seen(data)}, which is not a notice's XML")
+    except (Blocked, Unavailable, httpx.HTTPError) as error:
+        path = VENDORED / f"{notice['document_number']}.xml"
+        reason = f"{type(error).__name__}: {' '.join(str(error).split())}"
+        try:
+            data = path.read_bytes()
+        except OSError:
+            raise SourceChanged(f"the Federal Register did not serve {url} ({reason}) and the package holds no copy of it at {path}") from None
+        check_sha256(data, notice["sha256"], path)
+        log.warning("The Federal Register did not serve %s: %s. Reading the notice from %s, the same XML at the pinned SHA-256 %s.", url, reason, path, notice["sha256"])
+        return data
+    check_sha256(data, notice["sha256"], url)
     return data
 
 
 def load(fetcher):
-    """(the notice as read(), the earlier notice as read(), the rows) from both notices, each downloaded at its pinned SHA-256. Stops if the notice does not say it updates the earlier one, or the two do not reconcile."""
+    """(the notice as read(), the earlier notice as read(), the rows) from both notices, each as download() gives it at its pinned SHA-256. Stops if the notice does not say it updates the earlier one, or the two do not reconcile."""
     notice, previous = read(download(fetcher, NOTICE)), read(download(fetcher, PREVIOUS))
     if notice["updates"] != PREVIOUS["citation"]:
         raise SourceChanged(f"the notice says it updates the notice at {notice['updates']}, not {PREVIOUS['citation']}")

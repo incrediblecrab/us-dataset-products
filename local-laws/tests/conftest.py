@@ -207,9 +207,17 @@ def edited_units(edit):
     return out.getvalue()
 
 
+def tribes_notices(directory):
+    """The notice samples laid out as the package keeps its copies of the notices, <document number>.xml, in directory, which it returns."""
+    for notice, data in ((tribes.NOTICE, TRIBES_NOTICE), (tribes.PREVIOUS, TRIBES_PREVIOUS)):
+        (directory / f"{notice['document_number']}.xml").write_bytes(data)
+    return directory
+
+
 @pytest.fixture
-def pins(monkeypatch):
-    """Pin the fixtures' SHA-256 in place of the real files'."""
+def pins(monkeypatch, tmp_path_factory):
+    """Pin the fixtures' SHA-256 in place of the real files', and keep the notice samples where the package keeps its copies of the notices, which are pinned as the real ones."""
+    monkeypatch.setattr(tribes, "VENDORED", tribes_notices(tmp_path_factory.mktemp("notices")))
     monkeypatch.setattr(census, "GOVT_UNITS_SHA256", sha256(UNITS))
     monkeypatch.setattr(census, "ORG02_SHA256", sha256(ORG02))
     monkeypatch.setattr(nyindex, "SHA256", sha256(NY_INDEX))

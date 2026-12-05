@@ -5,6 +5,7 @@ import datetime
 import hashlib
 import itertools
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import httpx
 import pytest
 import yaml
 
-from conftest import CODE, NY_SAMPLE, FakeFetcher, FakeNYApi, fake_locus_download, nfip_snapshot, rezipped
+from conftest import CODE, NFIP_CSV, NY_SAMPLE, TRIBES_NOTICE, FakeFetcher, FakeNYApi, fake_locus_download, nfip_snapshot, rezipped
 from local_laws import census, cli, locus, nfip, nyindex, nylaws, tribes
 from local_laws.http import Blocked, Unavailable
 from local_laws.schema import TABLES
@@ -148,7 +149,7 @@ def test_verify_exits_1_on_a_problem_and_card_repairs_the_card(tmp_path, offline
     (lambda monkeypatch: monkeypatch.setattr(nyindex, "SHA256", "0" * 64), f"SourceChanged: {nyindex.URL} has SHA-256"),
     (lambda monkeypatch: monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({nyindex.URL: Blocked("HTTP 403 from zenodo.org")})), "Blocked: HTTP 403 from zenodo.org"),
     (lambda monkeypatch: monkeypatch.setitem(tribes.PREVIOUS, "sha256", "0" * 64), f"SourceChanged: {tribes.PREVIOUS['url']} has SHA-256"),
-    (lambda monkeypatch: monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({tribes.NOTICE["url"]: Blocked("bot challenge at www.federalregister.gov/")})), "Blocked: bot challenge at www.federalregister.gov/"),
+    (lambda monkeypatch: monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({tribes.NOTICE["url"]: TRIBES_NOTICE.replace(b"Absentee-Shawnee", b"Absentee Shawnee")})), f"SourceChanged: {tribes.NOTICE['url']} has SHA-256"),
     (lambda monkeypatch: monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({nfip.CSV_URL: Blocked("HTTP 403 from www.fema.gov")})), "Blocked: HTTP 403 from www.fema.gov"),
     (lambda monkeypatch: monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({nfip.API_URL: b"<html>"})), "SourceChanged: the OpenFEMA file cannot be read as parquet"),
 ])
@@ -346,6 +347,82 @@ def test_check_freshness_fails_for_changed_source_bytes(published, offline, monk
     assert run("check-freshness", "--local", str(store.root)) == 1
     report, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
     assert report["status"] == "changed" and report["problems"]
+
+
+def test_check_freshness_lets_a_newer_harvest_wait_for_the_next_run_until_the_published_reading_ages(published, offline, monkeypatch, capsys):
+    """The scheduled run starts before the day's harvest lands: Sync builds from yesterday's, and the check half an hour later sees today's."""
+    store, manifest = published
+    assert (manifest["sources"]["nfip_communities"]["retrieved_at"], manifest["sources"]["nfip_communities"]["api"]["retrieved_at"]) == ("2026-09-26T08:18:00Z", "2026-09-26T08:23:00Z")
+    nfip.save(harvested(csv=NFIP_CSV + b"\n"), store.root / nfip.HARVEST)
+    before = store.file_sha256s(store.list_files())
+    monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({nfip.CSV_URL: fema_403()}))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+
+    def check(now):
+        monkeypatch.setattr(nfip, "now", lambda: now)
+        code = run("check-freshness", "--local", str(store.root))
+        out = capsys.readouterr().out
+        return code, json.JSONDecoder().raw_decode(out)[0], [line for line in out.splitlines() if line.startswith("::")]
+
+    for now, age in (("2026-09-27T13:10:00Z", "28.9"), ("2026-09-28T08:17:59Z", "48.0")):
+        code, report, said = check(now)
+        assert (code, report["status"], report["problems"]) == (0, "pending", [])
+        assert report["compared_with"] == {"path": nfip.HARVEST, "retrieved_at": "2026-09-27T08:18:00Z"} and "verified_by" not in report and "HTTPStatusError" in report["unreadable"]
+        assert said == [f"::warning::FEMA refresh pending: {nfip.HARVEST}, FEMA's files as read on 2026-09-27T08:18:00Z, differs from the published files and the next run builds from it; the oldest published source reading is {age} hours old, below the 48-hour alert limit."]
+    code, report, said = check("2026-09-28T08:18:00Z")
+    assert (code, report["status"]) == (1, "stale") and "verified_by" not in report
+    assert said == ["::error::The published FEMA reading is 48.0 hours old (limit 48 hours) and a newer harvest from 2026-09-27T08:18:00Z has not been built yet. New York updates are independent; the FEMA table refreshes when a run builds from the harvest."]
+    assert said == [f"::error::{problem}" for problem in report["problems"]]
+    assert store.file_sha256s(store.list_files()) == before, "the check writes nothing"
+
+    nfip.save(harvested(csv=NFIP_CSV + b"\n", retrieved_at="2026-09-26T08:18:00Z"), store.root / nfip.HARVEST)
+    code, report, said = check("2026-09-27T13:10:00Z")
+    assert (code, report["status"]) == (1, "changed"), "a harvest no newer than the published reading is not one the next run builds from"
+    assert said == ["::error::Published FEMA files differ from the live source; a refresh is still needed."]
+
+
+def test_check_freshness_fails_at_once_when_fema_itself_serves_other_files_whatever_the_harvest_holds(published, offline, monkeypatch, capsys):
+    store, _ = published
+    nfip.save(harvested(csv=NFIP_CSV + b"\n"), store.root / nfip.HARVEST)
+    monkeypatch.setattr(nfip, "now", lambda: "2026-09-27T13:10:00Z")
+    monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({nfip.CSV_URL: NFIP_CSV + b"\n"}))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert run("check-freshness", "--local", str(store.root)) == 1
+    out = capsys.readouterr().out
+    report, _ = json.JSONDecoder().raw_decode(out)
+    assert report["status"] == "changed" and "compared_with" not in report and "unreadable" not in report
+    assert [line for line in out.splitlines() if line.startswith("::")] == ["::error::Published FEMA files differ from the live source; a refresh is still needed."]
+
+
+def test_a_run_stops_with_nothing_written_when_the_notice_is_not_served_and_the_package_s_copy_is_not_the_pinned_one(tmp_path, offline, monkeypatch, capsys):
+    path = tribes.VENDORED / "2026-01899.xml"
+    path.write_bytes(TRIBES_NOTICE + b"\n")
+    monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({tribes.NOTICE["url"]: Blocked("bot challenge at www.federalregister.gov/")}))
+    out = tmp_path / "out"
+    assert run("run", "--local", str(out)) == cli.STOPPED
+    assert f"stopped, nothing written: SourceChanged: {path} has SHA-256 {hashlib.sha256(TRIBES_NOTICE + b'\n').hexdigest()}, not the pinned {tribes.NOTICE['sha256']}" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_a_run_the_federal_register_does_not_serve_a_notice_to_builds_and_verifies_from_the_package_s_copy(tmp_path, offline, monkeypatch, capsys, caplog, snapshot, flood):
+    served, copied = tmp_path / "served", tmp_path / "copied"
+    assert run("run", "--local", str(served), "--ny-snapshot", snapshot, "--nfip-snapshot", flood) == 0
+    page = b"<!DOCTYPE html><html><head><title>Request Access</title></head><body>automated access</body></html>"
+    monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({tribes.NOTICE["url"]: page, tribes.PREVIOUS["url"]: Unavailable("HTTP 503 from www.federalregister.gov/documents")}))
+    with caplog.at_level(logging.WARNING, logger="local_laws"):
+        assert run("run", "--local", str(copied), "--ny-snapshot", snapshot, "--nfip-snapshot", flood) == 0
+    said = [record.getMessage() for record in caplog.records]
+    assert len(said) == 2 and f"did not serve {tribes.NOTICE['url']}: NotServed: {tribes.NOTICE['url']} answered with {len(page):,} bytes with SHA-256 {hashlib.sha256(page).hexdigest()}, beginning '<!DOCTYPE html><html><head><title>Request Access</title></head><body>automated access</body></html>'" in said[0]
+    assert f"did not serve {tribes.PREVIOUS['url']}: Unavailable: HTTP 503 from www.federalregister.gov/documents. Reading the notice from {tribes.VENDORED / '2024-29005.xml'}" in said[1]
+    tables = [path for path in FILES if path.startswith("data/")]
+    assert LocalStore(copied).file_sha256s(tables) == LocalStore(served).file_sha256s(tables)
+    recorded = lambda root: json.loads((root / MANIFEST).read_text())["sources"]["federally_recognized_tribes"]
+    assert recorded(copied) == recorded(served), "the manifest records the notices as pinned, however they were read"
+    caplog.clear()
+    capsys.readouterr()
+    with caplog.at_level(logging.WARNING, logger="local_laws"):
+        assert run("verify", "--local", str(copied)) == 0
+    assert json.loads(capsys.readouterr().out)["problems"] == [] and len(caplog.records) == 2
 
 
 def test_check_freshness_cannot_succeed_without_a_published_reading(tmp_path, offline, capsys):

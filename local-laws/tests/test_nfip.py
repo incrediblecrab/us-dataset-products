@@ -57,6 +57,39 @@ def test_live_matching_hashes_establish_freshness_without_rewriting_reading_date
         assert changed["status"] == "changed" and changed["problems"]
 
 
+HARVESTED = {"sha256": "csv2", "api_sha256": "api", "via": nfip.HARVEST, "retrieved_at": "2026-10-05T13:00:00Z"}
+
+
+@pytest.mark.parametrize("seconds, status", [(-1, "pending"), (0, "stale"), (1, "stale")])
+def test_a_newer_harvest_that_differs_is_a_pending_refresh_until_the_published_reading_reaches_the_age_limit(seconds, status):
+    read = datetime.datetime(2026, 10, 4, 12, 40, tzinfo=datetime.UTC)
+    source = {"retrieved_at": "2026-10-04T12:45:00Z", "sha256": "csv", "api": {"retrieved_at": read.isoformat(), "sha256": "api"}}
+    checked = read + datetime.timedelta(hours=nfip.MAX_UNVERIFIED_HOURS, seconds=seconds)
+    report = nfip.freshness(source, HARVESTED, checked.isoformat())
+    assert report["status"] == status and report["age_hours"] == nfip.MAX_UNVERIFIED_HOURS + seconds / 3600
+    if status == "pending":
+        assert report["problems"] == []
+    else:
+        assert report["problems"] == [f"The published FEMA reading is {report['age_hours']:.1f} hours old (limit 48 hours) and a newer harvest from 2026-10-05T13:00:00Z has not been built yet. New York updates are independent; the FEMA table refreshes when a run builds from the harvest."]
+    for key in ("sha256", "api_sha256"):
+        assert nfip.freshness(source, {**HARVESTED, "sha256": "csv", key: "changed"}, checked.isoformat())["status"] == status
+    assert nfip.freshness(source, dict(HARVESTED, sha256="csv"), checked.isoformat())["status"] == "current", "a harvest of the published files verifies them at any age"
+
+
+@pytest.mark.parametrize("head", [
+    {"sha256": "csv2", "api_sha256": "api"},
+    {"sha256": "csv2", "api_sha256": "api", "retrieved_at": "2026-10-05T13:00:00Z"},
+    dict(HARVESTED, via="sources/other.zip"),
+    dict(HARVESTED, retrieved_at="2026-10-04T12:45:00Z"),
+    dict(HARVESTED, retrieved_at="2026-10-03T13:00:00Z"),
+])
+def test_only_a_newer_harvest_may_differ_from_the_published_files(head):
+    source = {"retrieved_at": "2026-10-04T12:45:00Z", "sha256": "csv", "api": {"retrieved_at": "2026-10-04T12:40:00Z", "sha256": "api"}}
+    for checked in ("2026-10-05T13:30:00Z", "2026-10-07T13:30:00Z"):
+        report = nfip.freshness(source, head, checked)
+        assert report["status"] == "changed" and report["problems"] == ["Published FEMA files differ from the live source; a refresh is still needed."]
+
+
 def test_freshness_uses_the_older_of_the_two_source_readings():
     source = {"retrieved_at": "2026-10-06T08:18:00Z", "api": {"retrieved_at": "2026-09-26T08:23:00Z"}}
     assert nfip.freshness(source, None, "2026-10-06T12:00:00Z")["status"] == "stale"

@@ -276,7 +276,14 @@ def freshness(source, head, checked_at=None):
     elif head is not None:
         changed = source.get("sha256") != head["sha256"] or (source.get("api") or {}).get("sha256") != head["api_sha256"]
         status = "changed" if changed else "current"
-        if changed:
+        # A head from HARVEST, read where fema.gov answers and later than the published reading, is the reading the next run builds from (cli.read_fema takes the newer of the two), so differing from it is a refresh on its way, not drift: the daily harvest lands after the scheduled run starts. It may wait as long as an unreadable source may. A head read from fema.gov itself that differs still fails at once.
+        awaited = changed and head.get("via") == HARVEST and head["retrieved_at"] > readings["retrieved_at"]
+        if awaited and age < MAX_UNVERIFIED_HOURS:
+            status = "pending"
+        elif awaited:
+            status = "stale"
+            problems.append(f"The published FEMA reading is {age:.1f} hours old (limit {MAX_UNVERIFIED_HOURS} hours) and a newer harvest from {head['retrieved_at']} has not been built yet. New York updates are independent; the FEMA table refreshes when a run builds from the harvest.")
+        elif changed:
             problems.append("Published FEMA files differ from the live source; a refresh is still needed.")
     elif age >= MAX_UNVERIFIED_HOURS:
         status = "stale"
