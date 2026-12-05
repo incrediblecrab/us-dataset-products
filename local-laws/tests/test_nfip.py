@@ -5,6 +5,7 @@ import datetime
 import io
 import re
 import zipfile
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -274,6 +275,32 @@ def test_a_snapshot_is_the_same_bytes_for_the_same_reading_and_loads_from_them(t
         assert [(info.filename, info.compress_type, info.date_time, info.create_system, info.external_attr >> 16) for info in archive.infolist()] == [
             (name, zipfile.ZIP_STORED, (1980, 1, 1, 0, 0, 0), 3, 0o644) for name in ("nation.csv", "NfipCommunityStatusBook.parquet", "read.json")]
     assert nfip.snapshot_bytes(nfip_snapshot() | {"retrieved_at": "2026-09-27T08:18:00Z"}) != data, "the reading's times are in the bytes"
+
+
+def test_a_refused_harvest_is_kept_whole_under_its_reading_time_and_only_the_newest_30_stay(tmp_path):
+    directory = tmp_path / "logs" / "rejected"
+    path = nfip.keep_rejected(nfip_snapshot(), directory)
+    assert path == directory / "nfip-rejected-2026-09-26T081800Z.zip"
+    assert nfip.load(path) == nfip_snapshot() and path.read_bytes() == nfip.snapshot_bytes(nfip_snapshot())
+    assert [each.name for each in directory.iterdir()] == [path.name], "the name it was written under is gone"
+    older = [directory / f"nfip-rejected-2026-08-{day:02d}T120000Z.zip" for day in range(1, 31)]
+    for each in older:
+        each.write_bytes(b"an older refused harvest")
+    (directory / "notes.txt").write_text("not a refused harvest")
+    later = nfip.keep_rejected(nfip_snapshot() | {"retrieved_at": "2026-09-27T08:18:00Z"}, directory)
+    assert nfip.KEEP_REJECTED == 30
+    assert sorted(each.name for each in directory.iterdir()) == sorted([each.name for each in older[2:]] + [path.name, later.name, "notes.txt"]), "the two oldest by name went, and nothing else"
+
+
+def test_a_refused_harvest_that_cannot_be_written_whole_leaves_no_file(tmp_path, monkeypatch):
+    def half(snapshot, path):
+        Path(path).write_bytes(nfip.snapshot_bytes(snapshot)[:100])
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(nfip, "save", half)
+    with pytest.raises(OSError, match="No space left on device"):
+        nfip.keep_rejected(nfip_snapshot(), tmp_path)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_differs_names_what_is_not_the_reading_a_manifest_records():

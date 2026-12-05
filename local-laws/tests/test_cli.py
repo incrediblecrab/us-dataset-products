@@ -7,6 +7,8 @@ import itertools
 import json
 import logging
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -604,6 +606,345 @@ def test_harvest_nfip_publish_stores_the_checked_reading_where_refused_runs_look
     assert not (tmp_path / "other" / nfip.HARVEST).exists(), "a reading that does not parse is not published"
 
 
+# The record FEMA's report held from December 2 to 4, 2026, after the sample's last community, and how the parser refuses it.
+REFUSED_CSV = NFIP_CSV + b',"RESERVATION","COUNTY"' + b"," * 11 + b"\n"
+REFUSAL = "SourceChanged: record 41: a line without a community number that is neither a note nor the rest of a county list: ['', 'RESERVATION', 'COUNTY', '', '', '', '', '', '', '', '', '', '', '']"
+
+
+@pytest.mark.parametrize("responses, stop", [({nfip.CSV_URL: REFUSED_CSV}, REFUSAL), ({nfip.API_URL: b"<html>"}, "SourceChanged: the OpenFEMA file cannot be read as parquet")], ids=["report", "openfema"])
+def test_a_harvest_that_is_read_and_refused_is_kept_as_read_and_never_published(tmp_path, offline, monkeypatch, capsys, snapshot, responses, stop):
+    clock = iter(["2026-12-02T13:00:07Z", "2026-12-02T13:00:27Z"])
+    monkeypatch.setattr(nfip, "now", lambda: next(clock))
+    monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher(responses))
+    read = nfip_snapshot() | {"retrieved_at": "2026-12-02T13:00:07Z", "api_retrieved_at": "2026-12-02T13:00:27Z"} | {"csv" if url == nfip.CSV_URL else "api": data for url, data in responses.items()}
+    out, hub, kept = tmp_path / "nfip.zip", tmp_path / "hub", tmp_path / "rejected"
+    kept.mkdir()
+    older = [kept / f"nfip-rejected-2026-11-{day:02d}T130007Z.zip" for day in range(1, 31)]
+    for each in older:
+        each.write_bytes(b"an older refused harvest")
+    assert run("harvest-nfip", "--out", str(out), "--local", str(hub), "--publish", "--keep-rejected", str(kept)) == cli.STOPPED
+    captured = capsys.readouterr()
+    path = kept / "nfip-rejected-2026-12-02T130007Z.zip"
+    assert nfip.load(path) == read, "exactly the files that were read, in the snapshot format"
+    assert sorted(kept.iterdir()) == older[1:] + [path], "the newest 30 stay"
+    report = json.loads(captured.out)
+    assert report["stopped"].startswith(stop)
+    assert report | {"stopped": None} == {"stopped": None, "rejected": str(path), "retrieved_at": "2026-12-02T13:00:07Z", "api_retrieved_at": "2026-12-02T13:00:27Z", "requests": 2}
+    assert captured.err == f"stopped, nothing written: {report['stopped']}; the files read are kept in {path}\n"
+    assert not out.exists() and not (hub / nfip.HARVEST).exists(), "a refused reading is neither saved to --out nor published"
+    # The kept file is a snapshot a local build reads, and refuses for the same reason.
+    assert run("run", "--local", str(tmp_path / "out"), "--workdir", str(tmp_path / "work"), "--ny-snapshot", snapshot, "--nfip-snapshot", str(path)) == cli.STOPPED
+    assert f"stopped, nothing written: {report['stopped']}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("error", [KeyError("communityIdNumber"), ValueError("invalid literal for int() with base 10: 'A'")], ids=["KeyError", "ValueError"])
+def test_a_harvest_the_parser_breaks_on_is_kept_and_the_error_still_propagates(tmp_path, offline, monkeypatch, capsys, error):
+    clock = itertools.cycle(["2026-12-02T13:00:07Z", "2026-12-02T13:00:27Z"])
+    monkeypatch.setattr(nfip, "now", lambda: next(clock))
+
+    def broken(table, data):
+        raise error
+
+    monkeypatch.setattr(nfip, "reconcile", broken)
+    out, hub, kept = tmp_path / "nfip.zip", tmp_path / "hub", tmp_path / "rejected"
+    with pytest.raises(type(error)) as raised:
+        run("harvest-nfip", "--out", str(out), "--local", str(hub), "--publish", "--keep-rejected", str(kept))
+    assert raised.value is error
+    captured = capsys.readouterr()
+    path = kept / "nfip-rejected-2026-12-02T130007Z.zip"
+    assert nfip.load(path) == nfip_snapshot() | {"retrieved_at": "2026-12-02T13:00:07Z", "api_retrieved_at": "2026-12-02T13:00:27Z"}
+    assert captured.err == f"failed, nothing written: {type(error).__name__}: {error}; the files read are kept in {path}\n" and json.loads(captured.out)["rejected"] == str(path)
+    assert not out.exists() and not (hub / nfip.HARVEST).exists()
+    # Without --keep-rejected the same error propagates and nothing is said or kept, as before.
+    with pytest.raises(type(error)):
+        run("harvest-nfip", "--out", str(out), "--local", str(hub), "--publish")
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", "") and list(kept.iterdir()) == [path] and not out.exists()
+
+
+@pytest.mark.parametrize("responses, stop", [
+    ({nfip.CSV_URL: Blocked("bot challenge at www.fema.gov/cis/nation.csv")}, "Blocked: bot challenge at www.fema.gov/cis/nation.csv"),
+    ({nfip.CSV_URL: Unavailable("HTTP 503 from www.fema.gov/cis/nation.csv")}, "Unavailable: HTTP 503 from www.fema.gov/cis/nation.csv"),
+    # The report arrived and OpenFEMA's file did not: there is no snapshot of the two to keep.
+    ({nfip.API_URL: Unavailable("HTTP 503 from www.fema.gov")}, "Unavailable: HTTP 503 from www.fema.gov"),
+    ({nfip.CSV_URL: "HTTP 403"}, None),
+], ids=["challenge", "unavailable", "openfema-unavailable", "http-403"])
+def test_a_harvest_fema_does_not_answer_has_nothing_to_keep(tmp_path, offline, monkeypatch, capsys, responses, stop):
+    monkeypatch.setattr(nfip, "now", lambda: "2026-12-02T13:00:07Z")
+    monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({url: fema_403() if answer == "HTTP 403" else answer for url, answer in responses.items()}))
+    out, hub, kept = tmp_path / "nfip.zip", tmp_path / "hub", tmp_path / "rejected"
+    argv = ("harvest-nfip", "--out", str(out), "--local", str(hub), "--publish", "--keep-rejected", str(kept))
+    if stop is None:
+        with pytest.raises(httpx.HTTPStatusError):
+            run(*argv)
+    else:
+        assert run(*argv) == cli.STOPPED
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", f"stopped, nothing written: {stop}\n" if stop else "")
+    assert not kept.exists() and not out.exists() and not (hub / nfip.HARVEST).exists()
+
+
+def test_a_refused_harvest_that_cannot_be_kept_still_stops_for_its_own_reason(tmp_path, offline, monkeypatch, capsys):
+    monkeypatch.setattr(nfip, "now", lambda: "2026-12-02T13:00:07Z")
+    monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({nfip.CSV_URL: REFUSED_CSV}))
+    out, hub, kept = tmp_path / "nfip.zip", tmp_path / "hub", tmp_path / "rejected"
+    kept.write_text("a file where the directory should be")
+    assert run("harvest-nfip", "--out", str(out), "--local", str(hub), "--publish", "--keep-rejected", str(kept)) == cli.STOPPED
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["stopped"] == REFUSAL and report["rejected"] is None and report["not_kept"].startswith("FileExistsError: ")
+    assert captured.err == f"stopped, nothing written: {REFUSAL}; the files read could not be kept in {kept}: {report['not_kept']}\n"
+    assert kept.read_text() == "a file where the directory should be" and not out.exists() and not (hub / nfip.HARVEST).exists()
+
+
+def aged(hours, **changes):
+    """A time hours after the older reading of harvested(**changes), as nfip.now gives one."""
+    snapshot = harvested(**changes)
+    older = min(datetime.datetime.fromisoformat(snapshot[key]) for key in ("retrieved_at", "api_retrieved_at"))
+    return (older + datetime.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# OpenFEMA's file read before the report, so that the older reading is not the one the report gives.
+API_FIRST = {"retrieved_at": "2026-09-27T08:23:00Z", "api_retrieved_at": "2026-09-27T08:18:00Z"}
+
+
+@pytest.mark.parametrize("actions", [True, False], ids=["actions", "local"])
+@pytest.mark.parametrize("seconds, status, code", [(-1, "fresh", 0), (0, "late", 1), (3600 * 30, "late", 1)], ids=["under", "at-limit", "over"])
+def test_check_harvest_calls_the_stored_harvest_late_once_its_older_reading_is_26_hours_old(published, offline, monkeypatch, capsys, actions, seconds, status, code):
+    store, manifest = published
+    nfip.save(harvested(**API_FIRST), store.root / nfip.HARVEST)
+    checked = aged(nfip.HARVEST_LATE_HOURS + seconds / 3600, **API_FIRST)
+    monkeypatch.setattr(nfip, "now", lambda: checked)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true") if actions else monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    assert nfip.HARVEST_LATE_HOURS == 26 and nfip.HARVEST_LATE_HOURS < nfip.MAX_UNVERIFIED_HOURS
+    assert run("check-harvest", "--local", str(store.root)) == code
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)  # nothing but the report on stdout: the watch reads it with jq
+    age = report.pop("age_hours")
+    message = report.pop("message")
+    assert report == {"status": status, "checked_at": checked, "retrieved_at": "2026-09-27T08:23:00Z", "api_retrieved_at": "2026-09-27T08:18:00Z", "limit_hours": 26, "published_reading": manifest["sources"]["nfip_communities"]["retrieved_at"], "max_unverified_hours": 48, "title": "local-laws: the FEMA harvest on the owner's Mac is late"}
+    assert age == pytest.approx(26 + seconds / 3600) and captured.err == ""
+    found = f"The newest FEMA harvest in {store.root} (`sources/nfip_harvest.zip`) holds FEMA's report as read on 2026-09-27T08:23:00Z and OpenFEMA's file as read on 2026-09-27T08:18:00Z. At this check, {checked}, the older reading is {age:.1f} hours old; the harvest is late at 26 hours."
+    if status == "fresh":
+        assert message == f"The FEMA harvest is current again. {found}"
+    else:
+        assert message.split("\n\n") == [
+            found,
+            "Until a harvest is stored, the FEMA table stays at the published reading of 2026-09-26T08:18:00Z, and the pipeline's freshness check fails once that reading is 48 hours old.",
+            "On the Mac, check the log, `~/Library/Logs/local-laws-fema.log`; the `--keep-rejected` directory, which holds the files of any harvest that was read and refused; whether the Mac was off or asleep at the hour of the harvest; and the launchd job `com.incrediblecrab.local-laws-fema`.",
+            "The watch closes this issue when it next finds a harvest younger than the limit.",
+        ]
+
+
+def test_check_harvest_takes_its_limits_from_nfip(published, offline, monkeypatch, capsys):
+    store, _ = published
+    nfip.save(harvested(), store.root / nfip.HARVEST)
+    monkeypatch.setattr(nfip, "now", lambda: aged(20))
+    monkeypatch.setattr(nfip, "HARVEST_LATE_HOURS", 20)
+    monkeypatch.setattr(nfip, "MAX_UNVERIFIED_HOURS", 36)
+    assert run("check-harvest", "--local", str(store.root)) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert (report["status"], report["limit_hours"], report["max_unverified_hours"]) == ("late", 20, 36)
+    assert "the harvest is late at 20 hours." in report["message"] and "fails once that reading is 36 hours old." in report["message"]
+
+
+@pytest.mark.parametrize("built", [True, False], ids=["published", "empty"])
+def test_check_harvest_fails_when_no_harvest_is_stored(tmp_path, published, offline, monkeypatch, capsys, built):
+    root = published[0].root if built else tmp_path / "empty"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setattr(nfip, "now", lambda: "2026-09-27T15:30:00Z")
+    assert run("check-harvest", "--local", str(root)) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert {key: report[key] for key in ("status", "retrieved_at", "api_retrieved_at", "age_hours", "published_reading")} == {"status": "missing", "retrieved_at": None, "api_retrieved_at": None, "age_hours": None, "published_reading": "2026-09-26T08:18:00Z" if built else None}
+    first, stays = report["message"].split("\n\n")[:2]
+    assert first == f"{root} holds no `sources/nfip_harvest.zip` at 2026-09-27T15:30:00Z, so no FEMA harvest from the owner's Mac is stored."
+    assert stays.startswith("Until a harvest is stored, the FEMA table stays " + ("at the published reading of 2026-09-26T08:18:00Z" if built else "as published") + ", and the pipeline's freshness check fails")
+
+
+def unreadable_store(args, write=False):
+    raise httpx.ConnectError("All connection attempts failed")
+
+
+@pytest.mark.parametrize("actions", [True, False], ids=["actions", "local"])
+@pytest.mark.parametrize("plant, stop", [
+    (lambda path, monkeypatch: path.write_bytes(b"<html>"), "SourceChanged: sources/nfip_harvest.zip cannot be read as a snapshot: BadZipFile"),
+    (lambda path, monkeypatch: nfip.save(harvested(api_retrieved_at="2026-09-29T08:23:00Z"), path), "SourceChanged: sources/nfip_harvest.zip gives readings on 2026-09-27T08:18:00Z and 2026-09-29T08:23:00Z, after this check at 2026-09-28T15:30:00Z"),
+    (lambda path, monkeypatch: nfip.save(harvested(retrieved_at="yesterday"), path), "ValueError: Invalid isoformat string: 'yesterday'"),
+    (lambda path, monkeypatch: nfip.save(harvested(retrieved_at="2026-09-27T08:18:00"), path), "TypeError: can't subtract offset-naive and offset-aware datetimes"),
+    (lambda path, monkeypatch: monkeypatch.setattr(cli, "open_store", unreadable_store), "ConnectError: All connection attempts failed"),
+], ids=["not-a-zip", "future", "not-a-time", "no-timezone", "hub-unreachable"])
+def test_check_harvest_that_cannot_finish_does_not_exit_as_a_late_harvest_does(published, offline, monkeypatch, capsys, actions, plant, stop):
+    store, _ = published
+    plant(store.root / nfip.HARVEST, monkeypatch)
+    monkeypatch.setattr(nfip, "now", lambda: "2026-09-28T15:30:00Z")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true") if actions else monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    assert run("check-harvest", "--local", str(store.root)) == cli.STOPPED != 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.rstrip().splitlines()[-1].startswith(f"{'::error::' if actions else 'error: '}harvest check could not finish: {stop}")
+
+
+def test_check_harvest_reads_the_dataset_anonymously(monkeypatch, capsys):
+    seen = {}
+
+    def hub(repo, token=None, create=False, tolerate=()):
+        seen.update(repo=repo, token=token, create=create)
+        raise RuntimeError("stop before network")
+
+    monkeypatch.setattr(cli, "HubStore", hub)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.delenv("HF_OIDC_RESOURCE", raising=False)
+    assert run("check-harvest") == cli.STOPPED
+    assert seen == {"repo": "incrediblecrab/us-local-laws", "token": False, "create": False} and "HF_OIDC_RESOURCE" not in os.environ
+    assert "::error::harvest check could not finish: RuntimeError: stop before network" in capsys.readouterr().err
+
+
+WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
+WATCH_TITLE = "local-laws: the FEMA harvest on the owner's Mac is late"
+WATCH_URL = "https://example.invalid/issues/8"
+WATCH_RUN = "https://example.invalid/run"
+# A stand-in for gh in the watch's issue step. gh.json holds the open issues, the calls still to fail, by subcommand, and whether a failing create opens the issue anyway; calls.json collects each call's arguments.
+FAKE_GH = """import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+calls, state = Path("calls.json"), json.loads(Path("gh.json").read_text())
+calls.write_text(json.dumps((json.loads(calls.read_text()) if calls.exists() else []) + [args]))
+command = args[1]
+failing = command in state["fail"]
+if failing:
+    state["fail"].remove(command)
+if command == "create" and (not failing or state["lost"]):
+    state["open"].append({"title": args[args.index("--title") + 1], "url": "%s"})
+if command == "close" and not failing:
+    state["open"] = [issue for issue in state["open"] if issue["url"] != args[2]]
+Path("gh.json").write_text(json.dumps(state))
+if failing:
+    sys.exit("HTTP 502: Bad Gateway")
+if command == "list":
+    print(json.dumps(state["open"]))
+if command == "create":
+    print("%s")
+""" % (WATCH_URL, WATCH_URL)
+
+
+def watch_step(name):
+    steps = yaml.safe_load((WORKFLOWS / "local-laws-harvest-watch.yml").read_text())["jobs"]["watch"]["steps"]
+    return next(step for step in steps if step.get("name") == name)
+
+
+def run_watch_step(directory, name, commands):
+    """Runs a step of the harvest watch as a runner would, with commands (name -> bash script) ahead of the real ones on PATH."""
+    for command, body in commands.items():
+        path = directory / command
+        path.write_text("#!/bin/bash\n" + body + "\n")
+        path.chmod(0o755)
+    env = {"PATH": f"{directory}:{os.environ['PATH']}", "RUN_URL": WATCH_RUN}
+    return subprocess.run(["bash", "-e", "-c", watch_step(name)["run"]], cwd=directory, env=env, capture_output=True, text=True)
+
+
+def watch_issues(directory, status, open_issues=(), fail=(), lost=False, report=None):
+    """The issue step run on a report of status, or on the text report, with open_issues open: (result, the gh subcommands called, their arguments, the issues left open, the waits)."""
+    (directory / "harvest.json").write_text(json.dumps({"status": status, "title": WATCH_TITLE, "message": f"The harvest is {status}.\n\nWhat to check."}, indent=1) + "\n" if report is None else report)
+    (directory / "gh.json").write_text(json.dumps({"open": list(open_issues), "fail": list(fail), "lost": lost}))
+    (directory / "fake_gh.py").write_text(FAKE_GH)
+    result = run_watch_step(directory, "Keep one issue open while the harvest is late", {"gh": f'exec "{sys.executable}" "{directory}/fake_gh.py" "$@"', "sleep": 'echo "$1" >> sleeps'})
+    calls = json.loads((directory / "calls.json").read_text()) if (directory / "calls.json").exists() else []
+    sleeps = (directory / "sleeps").read_text().split() if (directory / "sleeps").exists() else []
+    return result, [call[1] for call in calls], calls, json.loads((directory / "gh.json").read_text())["open"], sleeps
+
+
+NEAR = {"title": WATCH_TITLE + " again", "url": "https://example.invalid/issues/5"}
+OPEN = {"title": WATCH_TITLE, "url": "https://example.invalid/issues/7"}
+LIST = ["issue", "list", "--state", "open", "--limit", "500", "--json", "title,url"]
+
+
+@pytest.mark.parametrize("status", ["late", "missing"])
+def test_the_watch_files_one_issue_for_a_late_harvest_and_comments_on_it_afterwards(tmp_path, status):
+    body = f"The harvest is {status}.\n\nWhat to check.\n\nRun: {WATCH_RUN}"
+    result, commands, calls, left, sleeps = watch_issues(tmp_path, status, [NEAR])
+    assert result.returncode == 0, result.stderr
+    assert calls == [LIST, ["issue", "create", "--title", WATCH_TITLE, "--body", body]] and sleeps == []
+    assert left == [NEAR, {"title": WATCH_TITLE, "url": WATCH_URL}]
+    assert result.stdout.splitlines()[-1] == f"::warning::{WATCH_TITLE}: {WATCH_URL}"
+    (tmp_path / "calls.json").unlink()
+    result, commands, calls, left, sleeps = watch_issues(tmp_path, status, left)
+    assert result.returncode == 0, result.stderr
+    assert calls == [LIST, ["issue", "comment", WATCH_URL, "--body", body]], "the open issue gets a comment, and no second issue"
+    assert len(left) == 2 and result.stdout.splitlines()[-1] == f"::warning::{WATCH_TITLE}: {WATCH_URL}"
+
+
+def test_the_watch_closes_the_issue_once_the_harvest_is_fresh_and_does_nothing_when_none_is_open(tmp_path):
+    result, commands, calls, left, sleeps = watch_issues(tmp_path, "fresh", [NEAR, OPEN])
+    assert result.returncode == 0, result.stderr
+    assert calls == [LIST, ["issue", "close", OPEN["url"], "--comment", f"The harvest is fresh.\n\nWhat to check.\n\nRun: {WATCH_RUN}"]]
+    assert left == [NEAR] and result.stdout.splitlines()[-1] == f"::notice::closed {WATCH_TITLE}: {OPEN['url']}"
+    (tmp_path / "calls.json").unlink()
+    result, commands, calls, left, sleeps = watch_issues(tmp_path, "fresh", left)
+    assert result.returncode == 0, result.stderr
+    assert calls == [LIST] and left == [NEAR] and result.stdout == "", "an issue with another title is not this one"
+
+
+@pytest.mark.parametrize("status, open_issues, fail, lost, code, commands, sleeps, left", [
+    ("late", [], ["list", "list"], False, 0, ["list"] * 3 + ["create"], ["10", "20"], 1),
+    ("late", [], ["list"] * 3, False, 1, ["list"] * 3, ["10", "20"], 0),
+    ("fresh", [OPEN], ["list"] * 3, False, 1, ["list"] * 3, ["10", "20"], 1),
+    # A create whose answer was lost opened the issue: the next lookup finds it, and no second one is filed.
+    ("late", [], ["create"], True, 0, ["list", "create", "list"], ["10"], 1),
+    ("late", [], ["create", "create"], False, 0, ["list", "create"] * 3, ["10", "20"], 1),
+    # Even the last failed create may have opened the issue, so a fourth lookup follows it, and no fourth create.
+    ("late", [], ["create"] * 3, False, 1, ["list", "create"] * 3 + ["list"], ["10", "20"], 0),
+    ("late", [OPEN], ["comment", "comment"], False, 0, ["list"] + ["comment"] * 3, ["10", "20"], 1),
+    ("late", [OPEN], ["comment"] * 3, False, 1, ["list"] + ["comment"] * 3, ["10", "20"], 1),
+    ("fresh", [OPEN], ["close", "close"], False, 0, ["list"] + ["close"] * 3, ["10", "20"], 0),
+    ("fresh", [OPEN], ["close"] * 3, False, 1, ["list"] + ["close"] * 3, ["10", "20"], 1),
+    ("unknown", [OPEN], [], False, 1, [], [], 1),
+], ids=["list-twice", "list-thrice", "fresh-list-thrice", "create-lost", "create-twice", "create-thrice", "comment-twice", "comment-thrice", "close-twice", "close-thrice", "unknown-status"])
+def test_the_watch_retries_issue_calls_after_10_and_20_seconds_and_fails_when_it_cannot_look_up_or_file(tmp_path, status, open_issues, fail, lost, code, commands, sleeps, left):
+    result, called, calls, still_open, waited = watch_issues(tmp_path, status, open_issues, fail, lost)
+    assert (result.returncode, called, waited) == (code, commands, sleeps), result.stderr
+    assert [issue["title"] for issue in still_open] == [WATCH_TITLE] * left, "never two open issues"
+    assert ("::warning::" in result.stdout) == (code == 0 and status == "late")
+
+
+@pytest.mark.parametrize("report", ["", "Traceback (most recent call last):\n", '{"status": "late"}\n', '{"status": "late", "title": "%s"}\n' % WATCH_TITLE], ids=["empty", "not-json", "no-title", "no-message"])
+def test_the_watch_files_nothing_on_output_that_is_not_a_whole_report(tmp_path, report):
+    """Python exits 1 on an error check-harvest does not catch, as check-harvest does for a late harvest, and then prints no report."""
+    result, called, calls, still_open, waited = watch_issues(tmp_path, None, [], report=report)
+    assert result.returncode != 0 and called == [] and still_open == [] and "::warning::" not in result.stdout
+
+
+@pytest.mark.parametrize("exit_code, step_code", [(0, 0), (1, 0), (2, 2), (3, 3)])
+def test_the_watch_fails_only_when_check_harvest_cannot_finish(tmp_path, exit_code, step_code):
+    result = run_watch_step(tmp_path, "Check the stored harvest", {"python": f'[ "$*" = "-m local_laws check-harvest" ] || exit 64\necho \'{{"status": "any"}}\'\nexit {exit_code}'})
+    assert result.returncode == step_code, result.stderr
+    assert (tmp_path / "harvest.json").read_text() == '{"status": "any"}\n' == result.stdout
+
+
+def test_the_harvest_watch_reads_the_dataset_and_writes_only_issues():
+    text = (WORKFLOWS / "local-laws-harvest-watch.yml").read_text()
+    workflow, pipeline = yaml.safe_load(text), yaml.safe_load((WORKFLOWS / "local-laws-pipeline.yml").read_text())
+    triggers = workflow.get("on", workflow.get(True))  # PyYAML reads the key `on` as True
+    assert triggers == {"schedule": [{"cron": "30 15 * * *"}, {"cron": "30 21 * * *"}], "workflow_dispatch": None}
+    assert workflow["permissions"] == {} and workflow["concurrency"] == {"group": "local-laws-harvest-watch", "cancel-in-progress": False}
+    assert list(workflow["jobs"]) == ["watch"]
+    job, sync = workflow["jobs"]["watch"], pipeline["jobs"]["sync"]
+    assert job["permissions"] == {"contents": "read", "issues": "write"}, "no id-token: the watch publishes nothing"
+    assert "secrets." not in text and "HF_TOKEN" not in text
+    assert job["runs-on"] == sync["runs-on"] and 0 < job["timeout-minutes"] <= 30
+    assert job["steps"][:3] == sync["steps"][:3], "the same pinned actions, Python and install as the pipeline"
+    assert [step["uses"].split("@")[0] for step in job["steps"] if "uses" in step] == ["actions/checkout", "actions/setup-python"] and job["steps"][1]["with"]["python-version"] == "3.14" and job["steps"][2] == {"run": "pip install -q ."}
+    assert all("${{" not in step["run"] for step in job["steps"] if "run" in step), "expressions reach the scripts through env only"
+    assert [step.get("name") for step in job["steps"][3:]] == ["Check the stored harvest", "Keep one issue open while the harvest is late", "Summary"]
+    check, issues, summary = job["steps"][3:]
+    assert "set -euo pipefail" in check["run"] and "python -m local_laws check-harvest | tee harvest.json || status=$?" in check["run"] and 'if [ "$status" -gt 1 ]; then exit "$status"; fi' in check["run"]
+    assert "if" not in check and "if" not in issues and "env" not in check
+    pins = next(step for step in sync["steps"] if step.get("name") == "Check reviewed source pins")
+    assert issues["env"] == pins["env"] == {"GH_TOKEN": "${{ github.token }}", "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}
+    assert "set -euo pipefail" in issues["run"] and "title=$(jq -er '.title' harvest.json)" in issues["run"] and "select(.title == $title)" in issues["run"]
+    assert cli.HARVEST_ISSUE == WATCH_TITLE and "local-laws: the FEMA harvest" not in text, "the title is the one check-harvest prints, written once"
+    assert summary["if"] == "${{ !cancelled() }}" and 'cat harvest.json; echo \'```\'; } >> "$GITHUB_STEP_SUMMARY"' in summary["run"]
+
+
 def test_a_run_fema_refuses_builds_from_a_newer_harvest_and_freshness_counts_it(tmp_path, offline, monkeypatch, capsys, snapshot, flood):
     out = tmp_path / "out"
     assert run("run", "--local", str(out), "--ny-snapshot", snapshot, "--nfip-snapshot", flood) == 0
@@ -668,7 +1009,7 @@ def test_probe_compares_a_newer_harvest_when_fema_refuses(published, offline, mo
     assert (report["head"]["nfip"] or {}).get("via") == (nfip.HARVEST if status != "unavailable" else None)
 
 
-@pytest.mark.parametrize("name", ["local-laws-pipeline.yml", "local-laws-test.yml"])
+@pytest.mark.parametrize("name", ["local-laws-pipeline.yml", "local-laws-test.yml", "local-laws-harvest-watch.yml"])
 def test_workflows_use_the_folder_inside_the_shared_checkout(name):
     workflow = yaml.safe_load((Path(__file__).resolve().parents[2] / ".github/workflows" / name).read_text())
     assert workflow["name"] == Path(name).stem
@@ -687,7 +1028,7 @@ def test_workflows_use_the_folder_inside_the_shared_checkout(name):
 def test_the_test_workflow_runs_the_suite_and_cannot_publish():
     workflow = yaml.safe_load((Path(__file__).resolve().parents[2] / ".github/workflows/local-laws-test.yml").read_text())
     triggers = workflow.get("on", workflow.get(True))  # PyYAML reads the key `on` as True
-    paths = ["local-laws/**", ".github/workflows/local-laws-test.yml"]
+    paths = ["local-laws/**", ".github/workflows/local-laws-test.yml", ".github/workflows/local-laws-harvest-watch.yml"]
     assert triggers == {"push": {"branches": ["main"], "paths": paths}, "pull_request": {"paths": paths}}
     assert workflow["concurrency"] == {"group": "local-laws-test-${{ github.ref }}", "cancel-in-progress": True}
     assert workflow["permissions"] == {"contents": "read"}

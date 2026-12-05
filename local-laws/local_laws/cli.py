@@ -1,4 +1,4 @@
-"""python -m local_laws {run,verify,card,harvest-ny,harvest-nfip}: build the dataset and publish it, check what is published, re-render its card, or read New York's local-law filings or FEMA's Community Status Book into a snapshot to build from, which harvest-nfip --publish also stores in the dataset."""
+"""python -m local_laws {run,verify,card,harvest-ny,harvest-nfip,check-harvest}: build the dataset and publish it, check what is published, re-render its card, read New York's local-law filings or FEMA's Community Status Book into a snapshot to build from, which harvest-nfip --publish also stores in the dataset, or check that the stored harvest is recent."""
 
 import argparse
 import datetime
@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+import traceback
 import zipfile
 from pathlib import Path
 
@@ -27,6 +28,10 @@ STOPPED = 2
 REVIEW = 3
 # What the Hub answers when Trusted Publishing was not registered for this repository and workflow.
 NO_PUBLISHER = "No trusted publisher configured"
+# The one issue the harvest watch (.github/workflows/local-laws-harvest-watch.yml) keeps open while the stored harvest is late, and where its text says to look on the Mac that harvests: the launchd job and the log that job writes.
+HARVEST_ISSUE = "local-laws: the FEMA harvest on the owner's Mac is late"
+HARVEST_JOB = "com.incrediblecrab.local-laws-fema"
+HARVEST_LOG = "~/Library/Logs/local-laws-fema.log"
 
 def open_store(args, write=False):
     """Reads are anonymous (token=False): the dataset is public. A write uses the token huggingface_hub finds, such as HF_TOKEN or Trusted Publishing, and creates the repo if it does not exist."""
@@ -123,6 +128,28 @@ def harvest_age_hours(snapshot, checked_at):
     """Hours from the older of the harvest's two readings to checked_at."""
     checked = datetime.datetime.fromisoformat(checked_at)
     return max((checked - datetime.datetime.fromisoformat(snapshot[key])).total_seconds() / 3600 for key in ("retrieved_at", "api_retrieved_at"))
+
+
+def harvest_watch(harvested, published, checked_at, where):
+    """Whether the harvest stored in where is fresh, late or missing at checked_at, by the older of its two readings, with the title of the issue the watch keeps and the text it files, comments or closes that issue with. published is the reading the published FEMA table was built from."""
+    report = {"status": "missing", "checked_at": checked_at, "retrieved_at": None, "api_retrieved_at": None, "age_hours": None, "limit_hours": nfip.HARVEST_LATE_HOURS, "published_reading": published, "max_unverified_hours": nfip.MAX_UNVERIFIED_HOURS, "title": HARVEST_ISSUE}
+    if harvested is None:
+        found = f"{where} holds no `{nfip.HARVEST}` at {checked_at}, so no FEMA harvest from the owner's Mac is stored."
+    else:
+        age = harvest_age_hours(harvested, checked_at)
+        if max(datetime.datetime.fromisoformat(harvested[key]) for key in ("retrieved_at", "api_retrieved_at")) > datetime.datetime.fromisoformat(checked_at):
+            raise SourceChanged(f"{nfip.HARVEST} gives readings on {harvested['retrieved_at']} and {harvested['api_retrieved_at']}, after this check at {checked_at}")
+        report |= {"status": "late" if age >= nfip.HARVEST_LATE_HOURS else "fresh", "retrieved_at": harvested["retrieved_at"], "api_retrieved_at": harvested["api_retrieved_at"], "age_hours": age}
+        found = f"The newest FEMA harvest in {where} (`{nfip.HARVEST}`) holds FEMA's report as read on {harvested['retrieved_at']} and OpenFEMA's file as read on {harvested['api_retrieved_at']}. At this check, {checked_at}, the older reading is {age:.1f} hours old; the harvest is late at {nfip.HARVEST_LATE_HOURS} hours."
+    if report["status"] == "fresh":
+        return report | {"message": f"The FEMA harvest is current again. {found}"}
+    stays = f"at the published reading of {published}" if published else "as published"
+    return report | {"message": "\n\n".join([
+        found,
+        f"Until a harvest is stored, the FEMA table stays {stays}, and the pipeline's freshness check fails once that reading is {nfip.MAX_UNVERIFIED_HOURS} hours old.",
+        f"On the Mac, check the log, `{HARVEST_LOG}`; the `--keep-rejected` directory, which holds the files of any harvest that was read and refused; whether the Mac was off or asleep at the hour of the harvest; and the launchd job `{HARVEST_JOB}`.",
+        "The watch closes this issue when it next finds a harvest younger than the limit.",
+    ])}
 
 
 def snapshot_head(snapshot):
@@ -346,6 +373,20 @@ def cmd_check_freshness(args):
         warn(f"FEMA refresh pending: {head['via']}, FEMA's files as read on {head['retrieved_at']}, differs from the published files and the next run builds from it; the oldest published source reading is {report['age_hours']:.1f} hours old, below the {report['max_unverified_hours']}-hour alert limit.")
     return 1 if report["problems"] else 0
 
+def cmd_check_harvest(args):
+    """Whether `harvest-nfip --publish` has stored a reading lately: exits 0 when the stored harvest is fresh, 1 when it is late or missing, and STOPPED when the check cannot finish, which an exit of 1 would report as a late harvest. Prints only the report, since the harvest watch reads it."""
+    try:
+        store = open_store(args)
+        text = store.read_text(MANIFEST)
+        report = harvest_watch(harvested_nfip_snapshot(store), source_readings(json.loads(text) if text else None)["nfip"], nfip.now(), args.local or f"the dataset {args.repo}")
+    except Exception as error:  # noqa: BLE001 - whatever stops the check, it has not found the harvest late
+        if not isinstance(error, SourceChanged):
+            traceback.print_exc()
+        warn(f"harvest check could not finish: {type(error).__name__}: {error}", level="error", file=sys.stderr)
+        return STOPPED
+    print(json.dumps(report, indent=1))
+    return 0 if report["status"] == "fresh" else 1
+
 def cmd_verify(args):
     from .verify import verify
 
@@ -413,15 +454,34 @@ def cmd_harvest_ny(args):
     print(json.dumps({"out": args.out, "total": snapshot["total"], "years": snapshot["years"], "started_at": snapshot["started_at"], "finished_at": snapshot["finished_at"], "requests": fetcher.requests}, indent=1))
     return 0
 
+def kept_rejected(snapshot, directory):
+    """(path, None) once the files of a harvest that was read and then refused are kept in directory, or (None, why) when they could not be saved there."""
+    try:
+        return str(nfip.keep_rejected(snapshot, directory)), None
+    except OSError as error:
+        return None, f"{type(error).__name__}: {error}"
+
 def cmd_harvest_nfip(args):
-    """Reads FEMA's Community Status Book and the OpenFEMA file it is checked against into a snapshot that `run --nfip-snapshot` builds from; checks that the two can be read and reconciled before writing it."""
-    fetcher = Fetcher()
+    """Reads FEMA's Community Status Book and the OpenFEMA file it is checked against into a snapshot that `run --nfip-snapshot` builds from; checks that the two can be read and reconciled before writing it. With --keep-rejected, files that were read and then refused are kept as read, so that a person can see what FEMA served; they are never written to --out or published."""
+    fetcher, snapshot = Fetcher(), None
     try:
         snapshot = nfip.harvest(fetcher)
         table = nfip.rows(snapshot["csv"])
         reconciled = nfip.reconcile(table, snapshot["api"])
-    except (SourceChanged, Blocked, Unavailable) as error:
-        print(f"stopped, nothing written: {type(error).__name__}: {error}", file=sys.stderr)
+    except (SourceChanged, Blocked, Unavailable, ValueError, KeyError) as error:
+        said = f"{type(error).__name__}: {error}"
+        # A failed request leaves no snapshot, so there is nothing to keep.
+        keep = snapshot is not None and args.keep_rejected
+        if keep:
+            rejected, problem = kept_rejected(snapshot, args.keep_rejected)
+            print(json.dumps({"stopped": said, "rejected": rejected} | ({"not_kept": problem} if problem else {}) | {"retrieved_at": snapshot["retrieved_at"], "api_retrieved_at": snapshot["api_retrieved_at"], "requests": fetcher.requests}, indent=1))
+            said += f"; the files read could not be kept in {args.keep_rejected}: {problem}" if problem else f"; the files read are kept in {rejected}"
+        if not isinstance(error, (SourceChanged, Blocked, Unavailable)):
+            # Not a stop the parser chose: the error propagates as it always has, after saying where the files it came from are.
+            if keep:
+                print(f"failed, nothing written: {said}", file=sys.stderr)
+            raise
+        print(f"stopped, nothing written: {said}", file=sys.stderr)
         return STOPPED
     finally:
         fetcher.close()
@@ -451,6 +511,7 @@ def main(argv=None):
 
     add("probe", cmd_probe, "cheaply decide whether New York, FEMA or the dataset card changed")
     add("check-pins", cmd_check_pins, "report newer releases of manually pinned sources (exit 3 for review, 1 if the check cannot finish)")
+    add("check-harvest", cmd_check_harvest, f"check that the dataset holds a FEMA harvest younger than {nfip.HARVEST_LATE_HOURS} hours (exit 1 when it is late or missing, 2 if the check cannot finish)")
     add("check-freshness", cmd_check_freshness, "check published FEMA files against the live source; fail if changed, or if unreadable or awaiting a newer harvest beyond the stored-reading age limit")
     run = add("run", cmd_run, "download the sources, check them, build the tables and commit them with the manifest and card")
     run.add_argument("--workdir", help="keep scratch files here (default: a temporary directory, deleted afterwards); LOCUS's download needs about 1.3 GB")
@@ -465,6 +526,7 @@ def main(argv=None):
     harvest = add("harvest-nfip", cmd_harvest_nfip, "read FEMA's Community Status Book and the OpenFEMA file it is checked against into a snapshot file")
     harvest.add_argument("--out", required=True, help="where to write the snapshot (a zip)")
     harvest.add_argument("--publish", action="store_true", help=f"also store the snapshot as {nfip.HARVEST} in the dataset, for scheduled runs that fema.gov refuses to build from; run it where fema.gov answers")
+    harvest.add_argument("--keep-rejected", metavar="DIR", help=f"when the files were read and then refused, keep them as read in DIR, as nfip-rejected-<reading time>.zip, a snapshot `run --nfip-snapshot` reads; DIR keeps the newest {nfip.KEEP_REJECTED}")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     for noisy in ("httpx", "httpcore", "huggingface_hub"):

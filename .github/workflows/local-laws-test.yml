@@ -1,12 +1,12 @@
-# Runs the test suite on pushes to main and pull requests that change local-laws/ or this workflow, so a change that breaks the pipeline fails here rather than in the next scheduled sync. It reads nothing from the Hub and cannot publish: no id-token, read-only contents.
+# Runs the test suite on pushes to main and pull requests that change local-laws/, this workflow or the harvest watch, whose shell the suite runs, so a change that breaks the pipeline fails here rather than in the next scheduled sync. It reads nothing from the Hub and cannot publish: no id-token, read-only contents.
 name: local-laws-test
 
 on:
   push:
     branches: [main]
-    paths: ['local-laws/**', '.github/workflows/local-laws-test.yml']
+    paths: ['local-laws/**', '.github/workflows/local-laws-test.yml', '.github/workflows/local-laws-harvest-watch.yml']
   pull_request:
-    paths: ['local-laws/**', '.github/workflows/local-laws-test.yml']
+    paths: ['local-laws/**', '.github/workflows/local-laws-test.yml', '.github/workflows/local-laws-harvest-watch.yml']
 
 permissions:
   contents: read

@@ -9,9 +9,11 @@ import hashlib
 import html
 import io
 import json
+import os
 import re
 import zipfile
 from collections import Counter
+from pathlib import Path
 
 import pyarrow.parquet as pq
 
@@ -35,6 +37,10 @@ SNAPSHOT = "sources/nfip_snapshot.zip"
 HARVEST = "sources/nfip_harvest.zip"
 # Allow two days for an unreadable source, regardless of the workflow schedule.
 MAX_UNVERIFIED_HOURS = 48
+# When `check-harvest` calls the stored harvest late. The owner's Mac harvests daily at 08:00 America/New_York, which is 13:00 UTC under EST and 12:00 UTC under EDT, so a newest harvest 26 hours old is one missed day plus slack: a signal on the day of the miss, well before MAX_UNVERIFIED_HOURS fails the freshness check.
+HARVEST_LATE_HOURS = 26
+# How many harvests the build refused keep_rejected leaves in a directory, the newest by name.
+KEEP_REJECTED = 30
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 OPENFEMA_STATEMENT = "This product uses the Federal Emergency Management Agency’s OpenFEMA API, but is not endorsed by FEMA. The Federal Government or FEMA cannot vouch for the data or analyses derived from these data after the data have been retrieved from the Agency's website(s)."
 # The report's header, and the one that begins its part for communities not participating, where the eighth column gives the sanction's date instead.
@@ -317,6 +323,22 @@ def snapshot_bytes(snapshot):
 def save(snapshot, path):
     with open(path, "wb") as handle:
         handle.write(snapshot_bytes(snapshot))
+
+
+def keep_rejected(snapshot, directory):
+    """Saves a harvest that was read and then refused, as save() writes any snapshot, so that load() and `run --nfip-snapshot` read exactly the files the refusal was about; returns its path, directory/nfip-rejected-<retrieved_at without its colons>.zip. The snapshot is written under another name and renamed, so a file of that name is always whole, and only the KEEP_REJECTED newest by name are left in directory."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"nfip-rejected-{snapshot['retrieved_at'].replace(':', '')}.zip"
+    partial = directory / f".{path.name}.part"
+    try:
+        save(snapshot, partial)
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
+    for old in sorted(directory.glob("nfip-rejected-*.zip"))[:-KEEP_REJECTED]:
+        old.unlink()
+    return path
 
 
 def load(source):
