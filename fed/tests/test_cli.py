@@ -20,10 +20,11 @@ from fed_products.pipeline import Context
 from fed_products.store import CARD, LocalStore
 from conftest import ScriptedSource, local_store, run_once, scripted
 
-WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW = WORKFLOWS / "fed-pipeline.yml"
 # What each command writes to $GITHUB_OUTPUT. The probe and run tests check the commands against this, and the workflow test checks the workflow's if: expressions against it.
-OUTPUTS = {"probe": {"needed"}, "run": {"commits", "more"}}
+OUTPUTS = {"probe": {"needed"}, "run": {"commits", "more"}, "squash": {"history", "history_title", "history_message"}}
 BOARD = ["2026-01-14", "2026-03-04"]
 
 
@@ -319,7 +320,9 @@ def test_the_workflow_calls_only_commands_options_and_outputs_the_cli_has(monkey
         assert not any(re.search(r"\bgit\s+(commit|push)\b", step.get("run") or "") for step in job["steps"]), f"job {job_name} commits"
         for step in job["steps"]:
             if "uses" in step:
-                assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"]), f"job {job_name}: {step['uses']} is not pinned to a commit"
+                # An action of this repository runs at the run's own commit; any other is pinned to a commit.
+                local = re.fullmatch(r"\./\.github/actions/[\w-]+", step["uses"]) and (ROOT / step["uses"] / "action.yml").is_file()
+                assert local or re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"]), f"job {job_name}: {step['uses']} is not pinned to a commit"
 
 
 def test_the_schedule_is_what_the_code_and_card_say():
@@ -373,7 +376,7 @@ def test_inactivity_runs_on_every_schedule_and_fails_from_50_idle_days_without_c
 def test_the_test_workflow_runs_the_suite_and_cannot_publish():
     workflow = yaml.safe_load((WORKFLOWS / "fed-test.yml").read_text())
     triggers = workflow.get("on", workflow.get(True))  # PyYAML reads the key `on` as True
-    paths = ["fed/**", ".github/workflows/fed-test.yml"]
+    paths = ["fed/**", ".github/workflows/fed-test.yml", ".github/actions/**"]
     assert triggers == {"push": {"branches": ["main"], "paths": paths}, "pull_request": {"paths": paths}}
     assert workflow["concurrency"] == {"group": "fed-test-${{ github.ref }}", "cancel-in-progress": True}
     assert workflow["permissions"] == {"contents": "read"}
@@ -405,3 +408,17 @@ def test_a_busy_hub_during_a_squash_is_retried(monkeypatch):
     monkeypatch.setattr(huggingface_hub, "HfApi", FakeHfApi)
     assert cli.main(["squash", "--repo", "x/y"]) == 0
     assert calls == ["x/y"] and waits == [60, 120]
+
+
+def test_a_refused_squash_reaches_the_issue_job_and_the_writer_never_holds_issues_write():
+    workflow, _ = load_workflow()
+    jobs = workflow["jobs"]
+    sync, history = jobs["sync"], jobs["history"]
+    squash, = [step for step in sync["steps"] if "python -m fed_products squash" in step.get("run", "")]
+    assert squash["id"] == "squash"
+    assert {key: sync["outputs"][key] for key in ("history", "history_title", "history_message")} == {key: f"${{{{ steps.squash.outputs.{key} }}}}" for key in ("history", "history_title", "history_message")}
+    assert history["needs"] == "sync" and history["permissions"] == {"contents": "read", "issues": "write"}
+    assert history["if"] == """${{ contains(fromJSON('["short", "squashed", "refused"]'), needs.sync.outputs.history) }}""", "a deferred squash leaves the issue as it is"
+    checkout, keep = history["steps"]
+    assert checkout["uses"] == sync["steps"][0]["uses"] and checkout["with"] == {"sparse-checkout": ".github/actions"}
+    assert keep == {"uses": "./.github/actions/keep-one-issue", "with": {"open": "${{ needs.sync.outputs.history == 'refused' }}", "title": "${{ needs.sync.outputs.history_title }}", "body": "${{ needs.sync.outputs.history_message }}"}}

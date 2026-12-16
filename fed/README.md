@@ -6,7 +6,7 @@ This folder builds and updates [us-federal-reserve-beige-book](https://huggingfa
 
 **Inputs:** the Board's [Beige Book pages](https://www.federalreserve.gov/monetarypolicy/publications/beige-book-default.htm) and FOMC historical pages, with HTML from October 30, 1996 on, and the Minneapolis Fed's [Beige Book archive](https://www.minneapolisfed.org/region-and-community/regional-economic-indicators/beige-book-archive) for earlier editions. No key is needed.
 
-**Outages:** If the Hub keeps answering HTTP 408, the probe leaves the sync decision to the next run. After `verify --live` succeeds, `squash` warns on stderr and defers if retries end in a transport error or if Hub HTTP 429, 500, 502, 503 or 504 prevents it from counting commits. If the squash itself exhausts retries on one of those statuses, it warns and defers only when the count is at most twice the threshold (`--min-commits`, default 1000); above that it fails the step. Other history errors still fail the run.
+**Outages:** If the Hub keeps answering HTTP 408, the probe leaves the sync decision to the next run. After `verify --live` succeeds, `squash` warns on stderr and defers if retries end in a transport error or if Hub HTTP 429, 500, 502, 503 or 504 prevents it from counting commits. If the squash itself exhausts retries on one of those statuses, it warns and defers only when the count is at most twice the threshold (`--min-commits`, default 1000); above that it fails the step. A squash the Hub refuses the job's Trusted Publishing token (401 or 403) warns and keeps one GitHub issue open with the command to squash from the Mac; other history errors still fail the run.
 
 **Files:**
 

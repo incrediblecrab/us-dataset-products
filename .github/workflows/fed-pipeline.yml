@@ -43,6 +43,9 @@ jobs:
       id-token: write
     outputs:
       more: ${{ steps.sync.outputs.more }}
+      history: ${{ steps.squash.outputs.history }}
+      history_title: ${{ steps.squash.outputs.history_title }}
+      history_message: ${{ steps.squash.outputs.history_message }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -72,6 +75,7 @@ jobs:
           set -o pipefail
           python -m fed_products verify --live | tee verify.json
       - name: Squash long history
+        id: squash
         if: ${{ !inputs.args && steps.sync.outputs.commits > 0 }}
         run: python -m fed_products squash
       - name: Summary
@@ -80,6 +84,25 @@ jobs:
           for step in probe run verify; do
             if [ -s "$step.json" ]; then { echo "### $step"; echo '```json'; cat "$step.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
           done
+
+  # While the Hub refuses this workflow's Trusted Publishing token the squash of long history, keep one issue open that names the command to squash from the Mac; a later run that finds the history short or squashes it closes the issue. A deferred squash (a busy Hub) leaves the issue as it is. A job of its own, so the job that writes the dataset never holds `issues: write`.
+  history:
+    needs: sync
+    if: ${{ contains(fromJSON('["short", "squashed", "refused"]'), needs.sync.outputs.history) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+      - uses: ./.github/actions/keep-one-issue
+        with:
+          open: ${{ needs.sync.outputs.history == 'refused' }}
+          title: ${{ needs.sync.outputs.history_title }}
+          body: ${{ needs.sync.outputs.history_message }}
 
   # GitHub starts scheduled runs late, or drops them, when it is busy. A sync that ran out of budget while still fetching therefore starts the next run instead of waiting; that run probes first, and continues the chain only if it too runs out of budget while fetching. A job of its own, so the job that parses downloaded pages never holds `actions: write`.
   # A chain stops after 10 continuations: the longest seen from October 19 to December 1, 2026 was 5, all scotus. The run that stops it logs a warning, and the next scheduled run starts a new chain, so a stuck `more` output cannot start runs without end.

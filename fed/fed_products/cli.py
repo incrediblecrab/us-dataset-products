@@ -17,6 +17,8 @@ from .store import CARD, SQUASH_AFTER_COMMITS, failure, hub_read
 
 # What the Hub answers a Trusted Publishing exchange for a repo that has no publisher registered (measured September 23, 2026 in the CRS pipeline's workflow run 35935093031).
 NO_PUBLISHER = "No trusted publisher configured"
+# What the Hub answers a job's super-squash although the same Trusted Publishing token lists the repo's commits and commits to it: 401 "Invalid username or password" on all 6 runs of the CRS bill summaries workflow that reached the squash from December 12 to 16, 2026. No squash commit had ever been made on any of the datasets. The Trusted Publishers docs say only that the token has "write access to that one repo".
+SQUASH_REFUSED = (401, 403)
 
 
 def open_store(args, write=False):
@@ -143,25 +145,39 @@ def cmd_verify(args):
 
 
 def cmd_squash(args):
-    """Replaces the repo's history with one commit once it is longer than --min-commits: every sync commits, and a rewritten partition's old chunks stay referenced by history until it is squashed."""
+    """Replaces the repo's history with one commit once it is longer than --min-commits: every sync commits, and a rewritten partition's old chunks stay referenced by history until it is squashed. Writes history=short|squashed|deferred|refused, with history_title and history_message, to $GITHUB_OUTPUT, so the workflow keeps one issue open while the Hub refuses the job's squash."""
     from huggingface_hub import HfApi
 
     api = HfApi()
     commits = None
+    title = f"fed: squash the history of {args.repo} from the Mac"
     try:
         commits = len(hub_read(api.list_repo_commits, args.repo, repo_type="dataset"))
         if commits <= args.min_commits:
             print(f"{commits} commits; not squashed (threshold {args.min_commits})")
+            github_output(history="short", history_title=title, history_message=f"{args.repo} has {commits} commits, at most the threshold of {args.min_commits}.")
             return 0
-        # Retried like a read: a squash whose answer was lost and is made again leaves the same one commit.
-        hub_read(api.super_squash_history, args.repo, repo_type="dataset", commit_message=f"Squash history of {commits} commits ({utcnow()})")
+        try:
+            # Retried like a read: a squash whose answer was lost and is made again leaves the same one commit.
+            hub_read(api.super_squash_history, args.repo, repo_type="dataset", commit_message=f"Squash history of {commits} commits ({utcnow()})")
+        except HfHubHTTPError as error:
+            # Listing the commits above already traded the job's OIDC token and used it, so a refusal here is the Hub refusing that token the squash, not a broken publisher. Only a job is excused: run from the Mac, a refusal fails.
+            if failure(error) not in SQUASH_REFUSED or os.environ.get("GITHUB_ACTIONS") != "true":
+                raise
+            message = (f"{args.repo} has {commits} commits, over the threshold of {args.min_commits}, and the Hub refused this job's Trusted Publishing token the squash (HTTP {failure(error)}). "
+                       f"Squash it from the Mac: `cd fed && keychain-env run -- .venv/bin/python -m fed_products squash --repo {args.repo} --min-commits {args.min_commits}`.")
+            warn(message)
+            github_output(history="refused", history_title=title, history_message=message)
+            return 0
     except (HfHubHTTPError, httpx.TransportError) as error:
         # Past twice the threshold a deferral is no longer harmless, whatever the failure: fail so the growth is seen.
         if (isinstance(error, HfHubHTTPError) and failure(error) not in (429, 500, 502, 503, 504)) or (commits is not None and commits > 2 * args.min_commits):
             raise
         print(f"::warning::could not confirm history maintenance for {args.repo}: {type(error).__name__}: {error}", file=sys.stderr)
+        github_output(history="deferred")
         return 0
     print(f"squashed {commits} commits in {args.repo}")
+    github_output(history="squashed", history_title=title, history_message=f"Squashed {commits} commits of {args.repo} into one.")
     return 0
 
 

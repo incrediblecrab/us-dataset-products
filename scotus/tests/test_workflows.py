@@ -35,7 +35,7 @@ def test_pipeline_schedule_matches_the_refresh_cadence():
 def test_the_test_workflow_runs_the_suite_and_cannot_publish():
     workflow = yaml.safe_load((Path(__file__).resolve().parents[2] / ".github/workflows/scotus-test.yml").read_text())
     triggers = workflow.get("on", workflow.get(True))  # PyYAML reads the key `on` as True
-    paths = ["scotus/**", ".github/workflows/scotus-test.yml"]
+    paths = ["scotus/**", ".github/workflows/scotus-test.yml", ".github/actions/**"]
     assert triggers == {"push": {"branches": ["main"], "paths": paths}, "pull_request": {"paths": paths}}
     assert workflow["concurrency"] == {"group": "scotus-test-${{ github.ref }}", "cancel-in-progress": True}
     assert workflow["permissions"] == {"contents": "read"}

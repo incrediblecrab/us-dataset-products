@@ -258,16 +258,47 @@ def test_stable_C6(published_hub, capsys, step, fault):
     assert published_hub.files == files
 
 
-@pytest.mark.parametrize("step", HISTORY_STEPS)
 @pytest.mark.parametrize("status", [401, 403])
-def test_floor_C6_authorization_refused(published_hub, step, status):
-    """A Hub authorization refusal while listing or squashing history still exits nonzero."""
-    call = getattr(published_hub, step)
-    call.side_effect = http_error(status)
+def test_floor_C6_authorization_refused_listing(published_hub, status):
+    """A Hub authorization refusal while listing history still exits nonzero: that call is the first to use the traded token, so a refusal there is a broken publisher."""
+    published_hub.list_repo_commits.side_effect = http_error(status)
     try:
         code = cli.main(SQUASH)
     except HfHubHTTPError as error:
         assert error.response.status_code == status
     else:
         assert code not in (None, 0)
-    assert call.called
+    published_hub.super_squash_history.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_job_s_refused_squash_warns_and_names_the_mac_command(published_hub, tmp_path, monkeypatch, capsys, status):
+    """Revised December 16, 2026: the Hub answered 401 to every crs-summaries squash from December 12, while the same token listed commits and committed. A job's refused squash warns, keeps every file and writes history=refused, with the title and the local command for the issue job."""
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    files = published_hub.files.copy()
+    published_hub.super_squash_history.side_effect = http_error(status)
+    assert cli.main(["squash", "--repo", "x/y", "--min-commits", "0"]) == 0
+    assert published_hub.super_squash_history.call_count == 1, "a refusal is not retried"
+    assert published_hub.files == files
+    written = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert written["history"] == "refused" and written["history_title"] == "crs: squash the history of x/y from the Mac"
+    assert f"(HTTP {status})" in written["history_message"] and "`cd crs && keychain-env run -- .venv/bin/python -m crs_products squash --repo x/y --min-commits 0`" in written["history_message"]
+    assert any(line.startswith("::warning::x/y has") for line in capsys.readouterr().out.splitlines())
+
+
+def test_a_refused_squash_run_from_the_mac_fails(published_hub, monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS")
+    published_hub.super_squash_history.side_effect = http_error(401)
+    with pytest.raises(HfHubHTTPError):
+        cli.main(SQUASH)
+
+
+@pytest.mark.parametrize("commits, history", [(1, "short"), (2, "squashed")])
+def test_squash_writes_whether_the_history_is_short_or_squashed(published_hub, tmp_path, monkeypatch, commits, history):
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    published_hub.list_repo_commits.return_value = [{}] * commits
+    assert cli.main(["squash", "--repo", "x/y", "--min-commits", "1"]) == 0
+    written = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert written["history"] == history and written["history_title"] == "crs: squash the history of x/y from the Mac" and "\n" not in written["history_message"]

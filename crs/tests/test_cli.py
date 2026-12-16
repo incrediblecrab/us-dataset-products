@@ -26,7 +26,7 @@ WORKFLOW = WORKFLOWS / "crs-pipeline.yml"
 DATASETS = {"crs-pipeline.yml": "products", "crs-summaries.yml": "summaries", "crs-constitution.yml": "constitution"}
 COMMANDS = {"crs-pipeline.yml": {"run", "probe", "verify", "squash"}, "crs-summaries.yml": {"run", "verify", "squash"}, "crs-constitution.yml": {"run", "verify", "squash"}}
 # What each command writes to $GITHUB_OUTPUT; the workflow test checks its if: expressions against this contract.
-OUTPUTS = {"probe": {"needed"}, "run": {"commits", "more"}, "verify": {"live_verified"}}
+OUTPUTS = {"probe": {"needed"}, "run": {"commits", "more"}, "verify": {"live_verified"}, "squash": {"history", "history_title", "history_message"}}
 
 
 @pytest.fixture
@@ -353,7 +353,7 @@ def test_the_workflow_calls_only_commands_options_and_outputs_the_cli_has(monkey
         assert key in jobs[job_name].get("outputs", {}), f"needs.{job_name}.outputs.{key}: job {job_name} declares no output {key}"
     # A job that starts runs starts this workflow, never after a bounded test, and holds no permission to touch the dataset; the job that parses downloads cannot start runs.
     starters = [job for job in jobs.values() if any("gh workflow run" in (step.get("run") or "") for step in job["steps"])]
-    assert bool(starters) == bool(needed) == (name != "crs-constitution.yml")
+    assert bool(starters) == any(key == "more" for _, key in needed) == (name != "crs-constitution.yml")
     for job in starters:
         assert all(f"gh workflow run {name} " in step["run"] for step in job["steps"] if "gh workflow run" in (step.get("run") or ""))
         assert "!inputs.args" in job["if"] and job["permissions"] == {"actions": "write"}
@@ -428,7 +428,7 @@ def test_inactivity_runs_on_every_schedule_and_fails_from_50_idle_days_without_c
 def test_the_test_workflow_runs_the_suite_and_cannot_publish():
     workflow = yaml.safe_load((WORKFLOWS / "crs-test.yml").read_text())
     triggers = workflow.get("on", workflow.get(True))  # PyYAML reads the key `on` as True
-    paths = ["crs/**", ".github/workflows/crs-test.yml"]
+    paths = ["crs/**", ".github/workflows/crs-test.yml", ".github/actions/**"]
     assert triggers == {"push": {"branches": ["main"], "paths": paths}, "pull_request": {"paths": paths}}
     assert workflow["concurrency"] == {"group": "crs-test-${{ github.ref }}", "cancel-in-progress": True}
     assert workflow["permissions"] == {"contents": "read"}

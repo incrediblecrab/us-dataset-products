@@ -1,0 +1,17 @@
+# Ubuntu's poppler-utils, for pdftotext. On December 14, 2026 crs-pipeline run 49288463651 failed because `apt-get update` exited on a third-party source of the runner image ("The repository 'https://packages.microsoft.com/ubuntu/24.04/prod noble InRelease' is no longer signed"), and `update && install` then skipped the install. apt still refreshes the other sources' lists when one fails, so a failed update only warns; the install is retried, and `pdftotext -v` proves it.
+name: "Install poppler"
+description: "Installs Ubuntu's poppler-utils, tolerating a broken third-party apt source, and fails unless pdftotext runs."
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        set -uo pipefail
+        for attempt in 1 2 3; do
+          sudo apt-get update -q || echo "::warning::apt-get update failed (attempt $attempt); installing from the package lists it did refresh"
+          if sudo apt-get install -y -q poppler-utils; then break; fi
+          if [ "$attempt" -eq 3 ]; then echo "::error::apt-get install poppler-utils failed 3 times"; exit 1; fi
+          sleep "$((20 * attempt))"
+        done
+        pdftotext -v

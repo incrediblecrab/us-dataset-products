@@ -4,9 +4,9 @@ name: crs-test
 on:
   push:
     branches: [main]
-    paths: ['crs/**', '.github/workflows/crs-test.yml']
+    paths: ['crs/**', '.github/workflows/crs-test.yml', '.github/actions/**']
   pull_request:
-    paths: ['crs/**', '.github/workflows/crs-test.yml']
+    paths: ['crs/**', '.github/workflows/crs-test.yml', '.github/actions/**']
 
 permissions:
   contents: read
@@ -26,10 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Install poppler
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q poppler-utils
-          pdftotext -v
+        uses: ./.github/actions/install-poppler
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.14"

@@ -4,9 +4,9 @@ name: scotus-test
 on:
   push:
     branches: [main]
-    paths: ['scotus/**', '.github/workflows/scotus-test.yml']
+    paths: ['scotus/**', '.github/workflows/scotus-test.yml', '.github/actions/**']
   pull_request:
-    paths: ['scotus/**', '.github/workflows/scotus-test.yml']
+    paths: ['scotus/**', '.github/workflows/scotus-test.yml', '.github/actions/**']
 
 permissions:
   contents: read

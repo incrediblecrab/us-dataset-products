@@ -159,8 +159,32 @@ def test_stable_F5(fake_hub, history_call, capsys, fault):
 
 
 @pytest.mark.parametrize("status", [401, 403])
-def test_floor_F5_hub_refusal(history_call, status):
-    """A 401 or 403 counting commits or squashing history after successful verification still fails the command."""
+def test_floor_F5_hub_refusal(fake_hub, history_call, status):
+    """A 401 or 403 counting commits still fails the command: that call is the first to use the traded token. Revised December 16, 2026: a job's refused squash warns and writes history=refused (the Hub answered 401 to every CRS summaries squash from December 12), while a squash refused on the Mac still fails."""
     history_call.side_effect = http_error(status)
-    assert_cli_fails(SQUASH, HfHubHTTPError)
+    if history_call is fake_hub.list_repo_commits:
+        assert_cli_fails(SQUASH, HfHubHTTPError)
+    else:
+        assert cli.main(SQUASH) == 0
     assert history_call.called
+
+
+def test_a_job_s_refused_squash_warns_and_names_the_mac_command(fake_hub, published, tmp_path, monkeypatch, capsys):
+    fake_hub.list_repo_commits = Mock(return_value=published.commits)
+    fake_hub.super_squash_history = Mock(side_effect=http_error(401))
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    assert cli.main(SQUASH) == 0
+    assert fake_hub.super_squash_history.call_count == 1, "a refusal is not retried"
+    written = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert written["history"] == "refused" and written["history_title"] == "fed: squash the history of x/y from the Mac"
+    assert "(HTTP 401)" in written["history_message"] and "`cd fed && keychain-env run -- .venv/bin/python -m fed_products squash --repo x/y --min-commits 0`" in written["history_message"]
+    assert any(line.startswith("::warning::x/y has") for line in capsys.readouterr().out.splitlines())
+
+
+def test_a_refused_squash_run_from_the_mac_fails(fake_hub, published, monkeypatch):
+    fake_hub.list_repo_commits = Mock(return_value=published.commits)
+    fake_hub.super_squash_history = Mock(side_effect=http_error(401))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    assert_cli_fails(SQUASH, HfHubHTTPError)

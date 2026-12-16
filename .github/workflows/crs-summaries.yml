@@ -43,6 +43,9 @@ jobs:
       id-token: write
     outputs:
       more: ${{ steps.sync.outputs.more }}
+      history: ${{ steps.squash.outputs.history }}
+      history_title: ${{ steps.squash.outputs.history_title }}
+      history_message: ${{ steps.squash.outputs.history_message }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -67,6 +70,7 @@ jobs:
           python -m crs_products verify --dataset summaries | tee verify.json
       # A run that changed something commits once, the daily check a few times more. Each commit rewrites the slices it changed, mostly the current congress's House and Senate bills: 2.8 MB together on September 25, 2026, and 6.7 MB for the 117th Congress's at its end. So 200 commits keep the history under about 1.4 GB.
       - name: Squash long history
+        id: squash
         if: ${{ !inputs.args && steps.sync.outputs.commits > 0 }}
         run: python -m crs_products squash --dataset summaries --min-commits 200
       - name: Summary
@@ -75,6 +79,25 @@ jobs:
           for step in run verify; do
             if [ -s "$step.json" ]; then { echo "### $step"; echo '```json'; cat "$step.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
           done
+
+  # While the Hub refuses this workflow's Trusted Publishing token the squash of long history, keep one issue open that names the command to squash from the Mac; a later run that finds the history short or squashes it closes the issue. A deferred squash (a busy Hub) leaves the issue as it is. A job of its own, so the job that writes the dataset never holds `issues: write`.
+  history:
+    needs: sync
+    if: ${{ contains(fromJSON('["short", "squashed", "refused"]'), needs.sync.outputs.history) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+      - uses: ./.github/actions/keep-one-issue
+        with:
+          open: ${{ needs.sync.outputs.history == 'refused' }}
+          title: ${{ needs.sync.outputs.history_title }}
+          body: ${{ needs.sync.outputs.history_message }}
 
   # A run that ran out of budget while still reading (after an outage, or when many slices must be read again) starts the next one instead of waiting for the schedule. A job of its own, so the job that writes the dataset never holds `actions: write`.
   # A chain stops after 10 continuations: the longest seen from October 19 to December 1, 2026 was 5, all scotus. The run that stops it logs a warning, and the next scheduled run starts a new chain, so a stuck `more` output cannot start runs without end.

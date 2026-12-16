@@ -4,9 +4,9 @@ name: fed-test
 on:
   push:
     branches: [main]
-    paths: ['fed/**', '.github/workflows/fed-test.yml']
+    paths: ['fed/**', '.github/workflows/fed-test.yml', '.github/actions/**']
   pull_request:
-    paths: ['fed/**', '.github/workflows/fed-test.yml']
+    paths: ['fed/**', '.github/workflows/fed-test.yml', '.github/actions/**']
 
 permissions:
   contents: read
