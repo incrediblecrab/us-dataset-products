@@ -4,9 +4,9 @@ name: local-laws-test
 on:
   push:
     branches: [main]
-    paths: ['local-laws/**', '.github/workflows/local-laws-test.yml', '.github/workflows/local-laws-harvest-watch.yml']
+    paths: ['local-laws/**', '.github/workflows/local-laws-test.yml', '.github/workflows/local-laws-harvest-watch.yml', '.github/actions/**']
   pull_request:
-    paths: ['local-laws/**', '.github/workflows/local-laws-test.yml', '.github/workflows/local-laws-harvest-watch.yml']
+    paths: ['local-laws/**', '.github/workflows/local-laws-test.yml', '.github/workflows/local-laws-harvest-watch.yml', '.github/actions/**']
 
 permissions:
   contents: read

@@ -1,5 +1,5 @@
 # Watches for the day's FEMA harvest. fema.gov refuses GitHub-hosted runners, so the FEMA table refreshes only from `harvest-nfip --publish` on the owner's Mac, daily at 08:00 America/New_York (13:00 UTC under EST, 12:00 UTC under EDT), which stores sources/nfip_harvest.zip in the dataset. From December 2 to 4, 2026, that harvest stopped three days running on a record of FEMA's report the parser refused, and nothing said so until local-laws-pipeline's freshness check failed at 48 hours.
-# Twice a day, after the harvest's hour, `check-harvest` reads the stored harvest anonymously and calls it late once its older reading is 26 hours old (HARVEST_LATE_HOURS in local_laws/nfip.py): one missed day plus slack. The second run is there because GitHub starts scheduled runs late and sometimes drops them. While the harvest is late or missing the workflow keeps one open issue, commenting on it at each later check, and passes with a warning linking to it; when the harvest is fresh again it comments on that issue and closes it. The run fails only if the check cannot finish or the issue cannot be looked up, filed, commented on or closed.
+# Twice a day, after the harvest's hour, `check-harvest` reads the stored harvest anonymously and calls it late once its older reading is 26 hours old (HARVEST_LATE_HOURS in local_laws/nfip.py): one missed day plus slack. The second run is there because GitHub starts scheduled runs late and sometimes drops them. While the harvest is late or missing the workflow keeps one open issue through .github/actions/keep-one-issue, commenting on it at each later check, and passes with a warning linking to it; when the harvest is fresh again it comments on that issue and closes it. The run fails only if the check cannot finish or the issue cannot be looked up, filed, commented on or closed.
 # It reads a public dataset and writes only issues: no secret, no id-token, nothing published.
 name: local-laws-harvest-watch
 
@@ -43,59 +43,31 @@ jobs:
           python -m local_laws check-harvest | tee harvest.json || status=$?
           # 0 is fresh and 1 is late or missing, which the next step files. Anything else means the check did not finish.
           if [ "$status" -gt 1 ]; then exit "$status"; fi
-      - name: Keep one issue open while the harvest is late
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      # check-harvest's report says whether the issue stays open; an unknown status, or a report without a title or message, fails before any issue call.
+      - name: Read the report
+        id: report
         run: |
           set -euo pipefail
-          # A call is tried up to three times, waiting 10 then 20 seconds.
-          retry() {
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if [ "$attempt" -lt 3 ]; then sleep "$((10 * attempt))"; fi
-            done
-            return 1
-          }
-          # The URL of the open issue with exactly this title, or nothing.
-          open_issue() {
-            local issues
-            issues=$(retry gh issue list --state open --limit 500 --json title,url) || return 1
-            jq -r --arg title "$title" 'map(select(.title == $title))[0].url // empty' <<< "$issues"
-          }
-
           state=$(jq -er '.status' harvest.json)
           title=$(jq -er '.title' harvest.json)
           message=$(jq -er '.message' harvest.json)
-          printf -v body '%s\n\nRun: %s' "$message" "$RUN_URL"
           case "$state" in
-            fresh)
-              url=$(open_issue)
-              if [ -n "$url" ]; then
-                retry gh issue close "$url" --comment "$body"
-                echo "::notice::closed $title: $url"
-              fi
-              ;;
-            late|missing)
-              filed=""
-              # Even the last failed create may have opened the issue. The fourth pass only looks up the exact title.
-              for lookup in 1 2 3 4; do
-                url=$(open_issue)
-                if [ -n "$url" ]; then break; fi
-                if [ "$lookup" -eq 4 ]; then exit 1; fi
-                filed=yes
-                if url=$(gh issue create --title "$title" --body "$body"); then break; fi
-                if [ "$lookup" -lt 3 ]; then sleep "$((10 * lookup))"; fi
-              done
-              # An issue that was open before this run gets this check as a comment; one this run filed already says it.
-              if [ -z "$filed" ]; then retry gh issue comment "$url" --body "$body"; fi
-              echo "::warning::$title: $url"
-              ;;
+            fresh) open=false ;;
+            late|missing) open=true ;;
             *)
               echo "::error::Unknown harvest status: $state"
               exit 1
               ;;
           esac
+          # The message has several lines, so it is written between delimiters no message can hold.
+          delimiter="harvest-message-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+          { echo "open=$open"; echo "title=$title"; echo "body<<$delimiter"; printf '%s\n' "$message"; echo "$delimiter"; } >> "$GITHUB_OUTPUT"
+      - name: Keep one issue open while the harvest is late
+        uses: ./.github/actions/keep-one-issue
+        with:
+          open: ${{ steps.report.outputs.open }}
+          title: ${{ steps.report.outputs.title }}
+          body: ${{ steps.report.outputs.body }}
       - name: Summary
         if: ${{ !cancelled() }}
         run: |

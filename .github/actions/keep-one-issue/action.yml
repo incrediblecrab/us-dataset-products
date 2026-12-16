@@ -1,4 +1,4 @@
-# Keeps one open issue with an exact title while a condition holds, and closes it once it no longer does. Used by the crs and fed workflows when the Hub refuses their squash of long history. The same logic as the issue step of local-laws-harvest-watch.yml, which its own tests pin and which is not yet moved here.
+# Keeps one open issue with an exact title while a condition holds, and closes it once it no longer does. Used by local-laws-harvest-watch.yml while the FEMA harvest is late, and by the crs, fed and scotus workflows while the Hub refuses their squash of long history. local-laws/tests/test_cli.py and crs/tests/test_workflow_actions.py run its script with a fake gh.
 name: "Keep one issue open"
 description: "While `open` is true, files the issue with this exact title, or comments on it if it is already open; once `open` is anything else, comments on an open issue with this title and closes it. A gh call is tried up to three times, waiting 10 then 20 seconds. Needs `issues: write`."
 inputs:

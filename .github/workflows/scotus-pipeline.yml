@@ -91,6 +91,9 @@ jobs:
     outputs:
       more: ${{ steps.sync.outputs.more }}
       fetched: ${{ steps.sync.outputs.fetched }}
+      history: ${{ steps.squash.outputs.history }}
+      history_title: ${{ steps.squash.outputs.history_title }}
+      history_message: ${{ steps.squash.outputs.history_message }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       # A scanned volume of the United States Reports is up to about 160 MB and a partition holds ten. On September 27, 2026 the runner had a 145 GB disk, and deleting the preinstalled toolchains took 2 to 7 minutes, so they are deleted only when less than 40 GB is free.
@@ -120,6 +123,7 @@ jobs:
           set -o pipefail
           python -m scotus_products run --dataset "$DATASET" --total-budget-minutes "$BUDGET" --workdir "$RUNNER_TEMP" $EXTRA_ARGS | tee run.json
       - name: Verify what changed
+        id: verify
         if: ${{ !cancelled() && !inputs.args && steps.sync.outputs.changed_collections != '' }}
         env:
           CHANGED: ${{ steps.sync.outputs.changed_collections }}
@@ -130,6 +134,11 @@ jobs:
             python -m scotus_products verify --dataset "$name" --workdir "$RUNNER_TEMP" | tee -a verify.json || status=1
           done
           exit $status
+      # After a run that changed something and verified, squash each of the seven datasets whose history is over 1000 commits. The Hub has refused the Trusted Publishing token a squash since at least December 12, 2026, so this mostly reports history=refused for the history job.
+      - name: Squash long history
+        id: squash
+        if: ${{ !cancelled() && !inputs.args && steps.verify.outcome == 'success' }}
+        run: python -m scotus_products squash
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
@@ -137,6 +146,25 @@ jobs:
           for step in run verify; do
             if [ -s "$step.json" ]; then { echo "### $step"; echo '```json'; cat "$step.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
           done
+
+  # While the Hub refuses this workflow's Trusted Publishing token the squash of long history, keep one issue open that names the command to squash from the Mac; a later run that finds every history short or squashes it closes the issue. A deferred squash (a busy Hub) leaves the issue as it is. A job of its own, so the job that writes the datasets never holds `issues: write`.
+  history:
+    needs: sync
+    if: ${{ contains(fromJSON('["short", "squashed", "refused"]'), needs.sync.outputs.history) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+      - uses: ./.github/actions/keep-one-issue
+        with:
+          open: ${{ needs.sync.outputs.history == 'refused' }}
+          title: ${{ needs.sync.outputs.history_title }}
+          body: ${{ needs.sync.outputs.history_message }}
 
   # GitHub starts scheduled runs late, or drops them, when it is busy. A sync that ran out of budget while files remained, or a cases build that ran out of budget, therefore starts the next run instead of waiting, as a backfill of the scanned United States Reports or of the docket pages needs several runs. Only a job that fetched something or committed a cases term continues the chain, and neither job may have failed: progress before a failure is not a reason to repeat it. The next run syncs every collection: GitHub keeps one waiting run and cancels an older waiting one, so the run started here can replace a waiting scheduled run and must do its work. A job of its own, so the job that parses downloaded pages never holds `actions: write`.
   # A chain stops after 10 continuations: the longest seen from October 19 to December 1, 2026 was 5, all scotus. The run that stops it logs a warning, and the next scheduled run starts a new chain, so a stuck `more` output cannot start runs without end.

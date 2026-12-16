@@ -1,4 +1,4 @@
-"""python -m scotus_products {run,card,verify,list,summarize} --dataset NAME: sync a collection, render its card, check it, print its listing counts, or count each partition's summary again from its rows. --dataset all runs every collection in turn."""
+"""python -m scotus_products {run,card,verify,list,summarize} --dataset NAME: sync a collection, render its card, check it, print its listing counts, or count each partition's summary again from its rows. --dataset all runs every collection in turn. python -m scotus_products squash: squash the long history of the seven Hub datasets."""
 
 import argparse
 import json
@@ -17,12 +17,18 @@ from .card import render, render_category, status as collection_status
 from .http import Fetcher
 from .pipeline import CLEAN_STOPS, SUMMARY_COLUMNS, Context, summarize, sync
 from .sources import COLLECTIONS, Listing
-from .store import CARD, HUB_ATTEMPTS, RETRYABLE, TRANSIENT, failure, partition_path, retry_delay
+from .store import CARD, HUB_ATTEMPTS, RETRYABLE, TRANSIENT, failure, hub_read, partition_path, retry_delay
 
 ALL = "all"
 # Run counts that mean the dataset now holds something it did not.
 CHANGES = ("added", "replaced", "updated", "delisted", "relisted")
 log = logging.getLogger("scotus_products")
+# The Hub's docs say a repo degrades after a few thousand commits. On December 16, 2026, 81 days after the first commits, us-scotus-case-documents and us-scotus-news-media held 1,087 commits each, us-scotus-opinions 1,056 and us-scotus-cases 982, and no scotus dataset had ever been squashed.
+SQUASH_AFTER_COMMITS = 1000
+# What the Hub answers a job's super-squash although the same Trusted Publishing token lists the repo's commits and commits to it: 401 "Invalid username or password" on all 6 crs-summaries runs that reached the squash from December 12 to 16, 2026. The Trusted Publishers docs say only that the token has "write access to that one repo". The keychain token squashed the same dataset from the Mac on December 16.
+SQUASH_REFUSED = (401, 403)
+BUSY_STATUSES = (429, 500, 502, 503, 504)
+ISSUE_TITLE = "scotus: squash the history of the Supreme Court datasets from the Mac"
 
 
 class TokenExchangeUnavailable(HfHubHTTPError):
@@ -243,6 +249,57 @@ def cmd_list(args):
     return 0
 
 
+def hub_repos():
+    """Every Hub dataset this folder writes: each category's, then the cases dataset."""
+    from .cases import REPO_ID as CASES
+
+    return [*dict.fromkeys(collection.repo_id for collection in COLLECTIONS.values()), CASES]
+
+
+def squash_one(repo, min_commits):
+    """short, squashed, deferred or refused for one repo; raises what must fail the step. As in crs and fed: a busy Hub defers while the history is at most twice min_commits, and in a job a 401 or 403 from the squash itself is a refusal, since listing the commits just before used the same token."""
+    from huggingface_hub import HfApi
+
+    commits = None
+    try:
+        trusted_publishing(repo)
+        api = HfApi()
+        commits = len(hub_read(api.list_repo_commits, repo, repo_type="dataset"))
+        if commits <= min_commits:
+            print(f"{repo}: {commits} commits; not squashed (threshold {min_commits})", flush=True)
+            return "short", commits
+        try:
+            # Retried like a read: a squash whose answer was lost and is made again leaves the same one commit.
+            hub_read(api.super_squash_history, repo, repo_type="dataset", commit_message=f"Squash history of {commits} commits ({time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})")
+        except HfHubHTTPError as error:
+            if failure(error) not in SQUASH_REFUSED or os.environ.get("GITHUB_ACTIONS") != "true":
+                raise
+            print(f"::warning::{repo} has {commits} commits, over the threshold of {min_commits}, and the Hub refused this job's Trusted Publishing token the squash (HTTP {failure(error)})", flush=True)
+            return "refused", commits
+    except (HfHubHTTPError, *TRANSIENT) as error:
+        if (isinstance(error, HfHubHTTPError) and failure(error) not in BUSY_STATUSES) or (commits is not None and commits > 2 * min_commits):
+            raise
+        print(f"::warning::history maintenance deferred for {repo}: {type(error).__name__}: {error}", flush=True)
+        return "deferred", commits
+    print(f"squashed {commits} commits in {repo}", flush=True)
+    return "squashed", commits
+
+
+def cmd_squash(args):
+    """Squashes each repo whose history is longer than --min-commits, and writes history=short|squashed|deferred|refused, with history_title and history_message, to $GITHUB_OUTPUT: refused if the Hub refused any squash, else deferred if any was deferred, so the workflow keeps one issue open while a squash is refused."""
+    results = {repo: squash_one(repo, args.min_commits) for repo in (args.repo or hub_repos())}
+    states = {state for state, _ in results.values()}
+    history = next(state for state in ("refused", "deferred", "squashed", "short") if state in states)
+    if history == "refused":
+        refused = ", ".join(f"{repo} ({commits} commits)" for repo, (state, commits) in results.items() if state == "refused")
+        message = (f"The Hub refused this job's Trusted Publishing token the squash of {refused}, each over the threshold of {args.min_commits}. "
+                   f"Squash them from the Mac while no scotus-pipeline run is in progress: `cd scotus && keychain-env run -- .venv/bin/python -m scotus_products squash --min-commits {args.min_commits}`.")
+    else:
+        message = "; ".join(f"{repo}: {state}, {commits} commits" for repo, (state, commits) in results.items())
+    step_outputs(history=history, history_title=ISSUE_TITLE, history_message=message)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m scotus_products")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -269,7 +326,10 @@ def main(argv=None):
             p.add_argument("--deep", action="store_true", help="also hash every stored file and extract its text again")
             p.add_argument("--redownload", type=int, default=0, metavar="N", help="also fetch N random listed files and compare them")
             p.add_argument("--seed", type=int, help="seed for the --redownload sample")
+    squash = sub.add_parser("squash", help="squash the history of every Hub dataset (or --repo) longer than --min-commits")
+    squash.add_argument("--repo", action="append", help="a Hub dataset to squash instead of all seven; may be repeated")
+    squash.add_argument("--min-commits", type=int, default=SQUASH_AFTER_COMMITS, help=f"squash only a longer history (default {SQUASH_AFTER_COMMITS})")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    return {"run": cmd_run, "card": cmd_card, "verify": cmd_verify, "list": cmd_list, "summarize": cmd_summarize}[args.command](args)
+    return {"run": cmd_run, "card": cmd_card, "verify": cmd_verify, "list": cmd_list, "summarize": cmd_summarize, "squash": cmd_squash}[args.command](args)

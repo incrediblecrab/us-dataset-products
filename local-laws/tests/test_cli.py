@@ -832,25 +832,69 @@ def watch_step(name):
     return next(step for step in steps if step.get("name") == name)
 
 
-def run_watch_step(directory, name, commands):
-    """Runs a step of the harvest watch as a runner would, with commands (name -> bash script) ahead of the real ones on PATH."""
+KEEP_ONE_ISSUE = WORKFLOWS.parent / "actions" / "keep-one-issue" / "action.yml"
+
+
+def run_script(directory, script, commands, env=None):
+    """Runs a step's script as a runner would, with commands (name -> bash script) ahead of the real ones on PATH."""
     for command, body in commands.items():
         path = directory / command
         path.write_text("#!/bin/bash\n" + body + "\n")
         path.chmod(0o755)
-    env = {"PATH": f"{directory}:{os.environ['PATH']}", "RUN_URL": WATCH_RUN}
-    return subprocess.run(["bash", "-e", "-c", watch_step(name)["run"]], cwd=directory, env=env, capture_output=True, text=True)
+    env = {"PATH": f"{directory}:{os.environ['PATH']}", "RUN_URL": WATCH_RUN, **(env or {})}
+    return subprocess.run(["bash", "-e", "-c", script], cwd=directory, env=env, capture_output=True, text=True)
+
+
+def run_watch_step(directory, name, commands, env=None):
+    return run_script(directory, watch_step(name)["run"], commands, env)
+
+
+def step_outputs(path):
+    """$GITHUB_OUTPUT as GitHub reads it: name=value lines, and name<<DELIMITER blocks."""
+    values, lines = {}, iter(path.read_text().splitlines())
+    for line in lines:
+        if "<<" in line and ("=" not in line or line.index("<<") < line.index("=")):
+            name, delimiter = line.split("<<", 1)
+            block = []
+            for inner in lines:
+                if inner == delimiter:
+                    break
+                block.append(inner)
+            values[name] = "\n".join(block)
+        else:
+            name, value = line.split("=", 1)
+            values[name] = value
+    return values
 
 
 def watch_issues(directory, status, open_issues=(), fail=(), lost=False, report=None):
-    """The issue step run on a report of status, or on the text report, with open_issues open: (result, the gh subcommands called, their arguments, the issues left open, the waits)."""
+    """The report step, then keep-one-issue with its outputs, run on a report of status, or on the text report, with open_issues open: (result, the gh subcommands called, their arguments, the issues left open, the waits)."""
     (directory / "harvest.json").write_text(json.dumps({"status": status, "title": WATCH_TITLE, "message": f"The harvest is {status}.\n\nWhat to check."}, indent=1) + "\n" if report is None else report)
     (directory / "gh.json").write_text(json.dumps({"open": list(open_issues), "fail": list(fail), "lost": lost}))
     (directory / "fake_gh.py").write_text(FAKE_GH)
-    result = run_watch_step(directory, "Keep one issue open while the harvest is late", {"gh": f'exec "{sys.executable}" "{directory}/fake_gh.py" "$@"', "sleep": 'echo "$1" >> sleeps'})
+    fakes = {"gh": f'exec "{sys.executable}" "{directory}/fake_gh.py" "$@"', "sleep": 'echo "$1" >> sleeps'}
+    output = directory / "github_output"
+    output.write_text("")
+    result = run_watch_step(directory, "Read the report", fakes, {"GITHUB_OUTPUT": str(output)})
+    if result.returncode == 0:
+        keep = watch_step("Keep one issue open while the harvest is late")
+        assert keep == {"name": "Keep one issue open while the harvest is late", "uses": "./.github/actions/keep-one-issue", "with": {"open": "${{ steps.report.outputs.open }}", "title": "${{ steps.report.outputs.title }}", "body": "${{ steps.report.outputs.body }}"}}
+        values = step_outputs(output)
+        script = yaml.safe_load(KEEP_ONE_ISSUE.read_text())["runs"]["steps"][0]["run"]
+        result = run_script(directory, script, fakes, {"OPEN": values["open"], "TITLE": values["title"], "BODY": values["body"]})
     calls = json.loads((directory / "calls.json").read_text()) if (directory / "calls.json").exists() else []
     sleeps = (directory / "sleeps").read_text().split() if (directory / "sleeps").exists() else []
     return result, [call[1] for call in calls], calls, json.loads((directory / "gh.json").read_text())["open"], sleeps
+
+
+def test_the_report_step_writes_the_message_whole_between_delimiters(tmp_path):
+    output = tmp_path / "github_output"
+    output.write_text("")
+    message = "The harvest is late.\n\nbody<<EOF\nEOF\nWhat to check."
+    (tmp_path / "harvest.json").write_text(json.dumps({"status": "late", "title": WATCH_TITLE, "message": message}))
+    result = run_watch_step(tmp_path, "Read the report", {}, {"GITHUB_OUTPUT": str(output)})
+    assert result.returncode == 0, result.stderr
+    assert step_outputs(output) == {"open": "true", "title": WATCH_TITLE, "body": message}
 
 
 NEAR = {"title": WATCH_TITLE + " again", "url": "https://example.invalid/issues/5"}
@@ -932,15 +976,16 @@ def test_the_harvest_watch_reads_the_dataset_and_writes_only_issues():
     assert "secrets." not in text and "HF_TOKEN" not in text
     assert job["runs-on"] == sync["runs-on"] and 0 < job["timeout-minutes"] <= 30
     assert job["steps"][:3] == sync["steps"][:3], "the same pinned actions, Python and install as the pipeline"
-    assert [step["uses"].split("@")[0] for step in job["steps"] if "uses" in step] == ["actions/checkout", "actions/setup-python"] and job["steps"][1]["with"]["python-version"] == "3.14" and job["steps"][2] == {"run": "pip install -q ."}
+    assert [step["uses"].split("@")[0] for step in job["steps"] if "uses" in step] == ["actions/checkout", "actions/setup-python", "./.github/actions/keep-one-issue"] and job["steps"][1]["with"]["python-version"] == "3.14" and job["steps"][2] == {"run": "pip install -q ."}
     assert all("${{" not in step["run"] for step in job["steps"] if "run" in step), "expressions reach the scripts through env only"
-    assert [step.get("name") for step in job["steps"][3:]] == ["Check the stored harvest", "Keep one issue open while the harvest is late", "Summary"]
-    check, issues, summary = job["steps"][3:]
+    assert [step.get("name") for step in job["steps"][3:]] == ["Check the stored harvest", "Read the report", "Keep one issue open while the harvest is late", "Summary"]
+    check, report, issues, summary = job["steps"][3:]
     assert "set -euo pipefail" in check["run"] and "python -m local_laws check-harvest | tee harvest.json || status=$?" in check["run"] and 'if [ "$status" -gt 1 ]; then exit "$status"; fi' in check["run"]
-    assert "if" not in check and "if" not in issues and "env" not in check
-    pins = next(step for step in sync["steps"] if step.get("name") == "Check reviewed source pins")
-    assert issues["env"] == pins["env"] == {"GH_TOKEN": "${{ github.token }}", "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}
-    assert "set -euo pipefail" in issues["run"] and "title=$(jq -er '.title' harvest.json)" in issues["run"] and "select(.title == $title)" in issues["run"]
+    assert "if" not in check and "if" not in report and "if" not in issues and "env" not in check and "env" not in report
+    assert report["id"] == "report" and "set -euo pipefail" in report["run"] and "title=$(jq -er '.title' harvest.json)" in report["run"]
+    keep = yaml.safe_load(KEEP_ONE_ISSUE.read_text())["runs"]["steps"][0]
+    assert keep["env"]["GH_TOKEN"] == "${{ github.token }}" and keep["env"]["RUN_URL"] == "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+    assert "set -euo pipefail" in keep["run"] and "select(.title == $title)" in keep["run"]
     assert cli.HARVEST_ISSUE == WATCH_TITLE and "local-laws: the FEMA harvest" not in text, "the title is the one check-harvest prints, written once"
     assert summary["if"] == "${{ !cancelled() }}" and 'cat harvest.json; echo \'```\'; } >> "$GITHUB_STEP_SUMMARY"' in summary["run"]
 
@@ -1028,7 +1073,7 @@ def test_workflows_use_the_folder_inside_the_shared_checkout(name):
 def test_the_test_workflow_runs_the_suite_and_cannot_publish():
     workflow = yaml.safe_load((Path(__file__).resolve().parents[2] / ".github/workflows/local-laws-test.yml").read_text())
     triggers = workflow.get("on", workflow.get(True))  # PyYAML reads the key `on` as True
-    paths = ["local-laws/**", ".github/workflows/local-laws-test.yml", ".github/workflows/local-laws-harvest-watch.yml"]
+    paths = ["local-laws/**", ".github/workflows/local-laws-test.yml", ".github/workflows/local-laws-harvest-watch.yml", ".github/actions/**"]
     assert triggers == {"push": {"branches": ["main"], "paths": paths}, "pull_request": {"paths": paths}}
     assert workflow["concurrency"] == {"group": "local-laws-test-${{ github.ref }}", "cancel-in-progress": True}
     assert workflow["permissions"] == {"contents": "read"}
