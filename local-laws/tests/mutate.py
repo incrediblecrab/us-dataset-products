@@ -40,6 +40,7 @@ MUTATIONS = [
     ("store.py", "landed commit never adopted", "                return head\n", "                return None\n"),
     ("store.py", "superseded store keeps calling", "        if self.superseded:\n            raise self.superseded\n", ""),
     ("store.py", "busy Hub or dropped connection not retried", "            except (HfHubHTTPError, *TRANSIENT) as error:\n                status = failure(error)", "            except HfHubHTTPError as error:\n                status = failure(error)"),
+    ("store.py", "huggingface_hub 2.x dropped connection not retried", "    TRANSIENT += (httpx2.TransportError,)\n", "    pass\n"),
     ("store.py", "read: dropped connection not retried", "except (HfHubHTTPError, *TRANSIENT, LocalEntryNotFoundError) as caught:", "except (HfHubHTTPError, LocalEntryNotFoundError) as caught:"),
     ("store.py", "read: busy file lookup read as a missing file", "except (HfHubHTTPError, *TRANSIENT, LocalEntryNotFoundError) as caught:", "except (HfHubHTTPError, *TRANSIENT) as caught:"),
     ("store.py", "read: busy file lookup raised as itself", "                raise error from None\n", "                raise\n"),

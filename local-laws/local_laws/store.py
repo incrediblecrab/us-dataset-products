@@ -27,6 +27,13 @@ HUB_ATTEMPTS = 4
 RETRYABLE = (408, 429, 500, 502, 503, 504)
 # Failures with no HTTP status that are still a busy Hub or network, so they are retried as well: a dropped connection or timeout, and a README check answered with a page that is not JSON. huggingface_hub 1.32.0 parses the validate-yaml body before it checks the status, so a busy Hub raises JSONDecodeError there, before anything is uploaded; the Fed scheduled run of September 27, 2026 stopped on one.
 TRANSIENT = (httpx.TransportError, json.JSONDecodeError)
+# huggingface_hub 2.x, which the owner's Mac runs the FEMA harvest under, sends its requests through httpx2, whose TransportError is not httpx's: on December 8, 2026 a connection reset during the harvest's commit (httpcore2.ReadError, which the hub raises as httpx2.ReadError) was not retried and ended the job. The pinned 1.32.0 that GitHub Actions runs has no httpx2.
+try:
+    import httpx2
+except ImportError:
+    pass
+else:
+    TRANSIENT += (httpx2.TransportError,)
 # Measured September 23, 2026 on a scratch dataset for the CRS pipeline: a commit whose parent_commit is no longer the branch head answers 412 Precondition Failed.
 CONFLICT = 412
 log = logging.getLogger("local_laws")

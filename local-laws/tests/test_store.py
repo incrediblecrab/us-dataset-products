@@ -200,6 +200,16 @@ def test_a_busy_readme_check_and_a_dropped_connection_are_retried(tmp_path, no_s
     assert api.commits == 1 and no_sleep == [60, 120], "retried twice, and the landed commit was adopted rather than made again"
 
 
+def test_a_dropped_connection_under_huggingface_hub_2_is_retried(tmp_path, no_sleep):
+    """The Mac's harvest runs under huggingface_hub 2.x, whose requests fail with httpx2 errors; on December 8, 2026 one reset during a commit was not retried."""
+    httpx2 = pytest.importorskip("httpx2", reason="only huggingface_hub 2.x brings httpx2; GitHub Actions runs the pinned 1.32.0")
+    api = FakeApi()
+    api.failures = [(httpx2.ReadError("planted: [Errno 54] Connection reset by peer"), False)]
+    hub = HubStore("x/y", api=api)
+    assert hub.commit(local_files(tmp_path), "build") == "commit-1"
+    assert api.commits == 1 and no_sleep == [60]
+
+
 def test_invalid_card_metadata_is_raised_at_once(tmp_path):
     api = FakeApi()
     api.failures = [(ValueError("Invalid metadata in README.md."), False)]
