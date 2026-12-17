@@ -266,6 +266,8 @@ MUTATIONS = [
     ("cli.py", "harvest-nfip: a failed save hides the refusal", "    except OSError as error:\n        return None, f\"{type(error).__name__}: {error}\"\n", "    except ZeroDivisionError as error:\n        return None, f\"{type(error).__name__}: {error}\"\n"),
     ("cli.py", "harvest-nfip: files the parser breaks on not kept", "    except (SourceChanged, Blocked, Unavailable, ValueError, KeyError) as error:", "    except (SourceChanged, Blocked, Unavailable) as error:"),
     ("cli.py", "harvest-nfip: parser breakage reads as a stop", "        if not isinstance(error, (SourceChanged, Blocked, Unavailable)):\n", "        if False:\n"),
+    ("cli.py", "harvest-nfip: a stuck read is never ended", "    faulthandler.dump_traceback_later(nfip.HARVEST_DEADLINE_SECONDS, exit=True, file=sys.__stderr__)\n", "    pass\n"),
+    ("cli.py", "harvest-nfip: a finished harvest is still ended at the deadline", "        faulthandler.cancel_dump_traceback_later()\n", "        pass\n"),
     ("cli.py", "harvest-nfip: kept path not said", "            said += f\"; the files read could not be kept in", "            f\"; the files read could not be kept in"),
     ("cli.py", "check-harvest: a late harvest is fresh", "\"late\" if age >= nfip.HARVEST_LATE_HOURS else \"fresh\"", "\"fresh\""),
     ("cli.py", "check-harvest: exact limit is fresh", "if age >= nfip.HARVEST_LATE_HOURS else", "if age > nfip.HARVEST_LATE_HOURS else"),

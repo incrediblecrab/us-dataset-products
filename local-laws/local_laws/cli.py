@@ -2,6 +2,7 @@
 
 import argparse
 import datetime
+import faulthandler
 import hashlib
 import json
 import logging
@@ -462,6 +463,15 @@ def kept_rejected(snapshot, directory):
         return None, f"{type(error).__name__}: {error}"
 
 def cmd_harvest_nfip(args):
+    """harvest_nfip, ended by a watchdog after nfip.HARVEST_DEADLINE_SECONDS. faulthandler's watchdog runs on its own thread, so it fires while the main thread is stuck in a socket read, where a Python-level timer would wait for the read to return."""
+    faulthandler.dump_traceback_later(nfip.HARVEST_DEADLINE_SECONDS, exit=True, file=sys.__stderr__)
+    try:
+        return harvest_nfip(args)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def harvest_nfip(args):
     """Reads FEMA's Community Status Book and the OpenFEMA file it is checked against into a snapshot that `run --nfip-snapshot` builds from; checks that the two can be read and reconciled before writing it. With --keep-rejected, files that were read and then refused are kept as read, so that a person can see what FEMA served; they are never written to --out or published."""
     fetcher, snapshot = Fetcher(), None
     try:

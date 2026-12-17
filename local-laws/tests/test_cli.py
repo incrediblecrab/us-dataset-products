@@ -9,6 +9,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -604,6 +605,34 @@ def test_harvest_nfip_publish_stores_the_checked_reading_where_refused_runs_look
     monkeypatch.setattr(cli, "Fetcher", lambda: FakeFetcher({nfip.CSV_URL: b"<html>"}))
     assert run("harvest-nfip", "--out", str(tmp_path / "bad.zip"), "--local", str(tmp_path / "other"), "--publish") == cli.STOPPED
     assert not (tmp_path / "other" / nfip.HARVEST).exists(), "a reading that does not parse is not published"
+
+
+# A harvest stuck as the launchd job was on December 17, 2026: blocked in a socket read that never returns.
+STUCK_HARVEST = """
+import socket, sys
+from local_laws import cli, nfip
+nfip.HARVEST_DEADLINE_SECONDS = 1
+waiting, _ = socket.socketpair()
+nfip.harvest = lambda fetcher: waiting.recv(1)
+cli.main(["harvest-nfip", "--out", sys.argv[1], "--local", sys.argv[2], "--publish"])
+"""
+
+
+def test_harvest_nfip_stuck_in_a_read_ends_with_a_traceback_after_its_deadline(tmp_path):
+    code = Path(cli.__file__).resolve().parents[1]
+    try:
+        result = subprocess.run([sys.executable, "-c", STUCK_HARVEST, str(tmp_path / "nfip.zip"), str(tmp_path / "hub")], cwd=code, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        pytest.fail("a harvest stuck in a read was never ended, so launchd would not start the next one")
+    assert result.returncode == 1
+    assert "Timeout" in result.stderr and "harvest_nfip" in result.stderr, "the log says where the harvest was stuck"
+    assert not (tmp_path / "hub").exists()
+
+
+def test_harvest_nfip_cancels_its_deadline_when_it_returns(tmp_path, offline, monkeypatch, capsys):
+    monkeypatch.setattr(nfip, "HARVEST_DEADLINE_SECONDS", 1)
+    assert run("harvest-nfip", "--out", str(tmp_path / "nfip.zip")) == 0
+    time.sleep(2)  # the watchdog would have ended this test process by now
 
 
 # The record FEMA's report held from December 2 to 4, 2026, after the sample's last community, and how the parser refuses it.

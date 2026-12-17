@@ -39,6 +39,8 @@ HARVEST = "sources/nfip_harvest.zip"
 MAX_UNVERIFIED_HOURS = 48
 # When `check-harvest` calls the stored harvest late. The owner's Mac harvests daily at 08:00 America/New_York, which is 13:00 UTC under EST and 12:00 UTC under EDT, so a newest harvest 26 hours old is one missed day plus slack: a signal on the day of the miss, well before MAX_UNVERIFIED_HOURS fails the freshness check.
 HARVEST_LATE_HOURS = 26
+# How long `harvest-nfip` may run before it writes every thread's traceback to stderr and exits 1. huggingface_hub's default HTTP client has no timeout, so a Hub reply that never comes blocks for good: on December 17, 2026 the 08:00 harvest's commit landed at 08:06:46 and the job was still waiting on the reply seven hours later, which would have kept launchd from starting the next day's harvest. A harvest normally finishes in minutes.
+HARVEST_DEADLINE_SECONDS = 3600
 # How many harvests the build refused keep_rejected leaves in a directory, the newest by name.
 KEEP_REJECTED = 30
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)
